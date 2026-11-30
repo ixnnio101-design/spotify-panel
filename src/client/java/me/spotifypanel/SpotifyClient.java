@@ -18,6 +18,7 @@ import java.net.URLEncoder;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.net.http.HttpHeaders;
+import java.text.Normalizer;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Iterator;
@@ -1409,6 +1410,12 @@ public final class SpotifyClient {
         if (!status.isBlank() && !"success".equalsIgnoreCase(status)) {
             return new Lyrics(uri, LyricsStatus.NOT_FOUND, false, List.of(), List.of(), "Lyrica не нашёл текст");
         }
+        if (!matchesTrackMetadata(title, artist, durationSeconds * 1000L, data)) {
+            LOG.debug("Rejected Lyrica result because its title/artist metadata does not match: {} / {}",
+                    metadataText(data, "title", "song"), metadataText(data, "artist", "artists"));
+            return new Lyrics(uri, LyricsStatus.NOT_FOUND, false, List.of(), List.of(),
+                    "Lyrica вернул текст другого трека; совпадение отклонено");
+        }
         List<LyricLine> timed = parseLyricaTimedLines(data);
         if (timed.isEmpty()) {
             if (bool(data, "instrumental")) return new Lyrics(uri, LyricsStatus.INSTRUMENTAL,
@@ -1463,6 +1470,14 @@ public final class SpotifyClient {
         JsonObject root = parsed.getAsJsonObject();
         String lrc = str(root, "lyrics");
         if (lrc.isBlank()) lrc = str(root, "lrc");
+        String returnedTitle = extractLrcTag(lrc, "ti");
+        String returnedArtist = extractLrcTag(lrc, "ar");
+        if (!matchesTrackMetadata(title, artist, durationSeconds * 1000L,
+                returnedTitle, returnedArtist, 0L)) {
+            LOG.debug("Rejected Better Lyrics/Kugou result because its LRC title/artist tags are missing or mismatched");
+            return new Lyrics(uri, LyricsStatus.NOT_FOUND, false, List.of(), List.of(),
+                    "Better Lyrics вернул текст без подтверждённого совпадения названия и исполнителя");
+        }
         LrcResult result = parseLrc(lrc);
         if (result.syncedLines().isEmpty()) {
             return new Lyrics(uri, LyricsStatus.NOT_FOUND, false, List.of(), List.of(),
@@ -1538,14 +1553,13 @@ public final class SpotifyClient {
     /** Fetch and normalize LiriQo's multi-provider response. */
     private Lyrics fetchLyricsFromLiriQo(String uri, String title, String artist,
                                          String album, long durationSeconds) throws Exception {
-        // Keep LiriQo in its fast default mode. full=1 waits for the full set of
-        // upstream providers and can add substantial latency; Lyrica and Better
-        // Lyrics already run in parallel as independent fallbacks.
+        // Use LiriQo's default quality-aware mode: fast=1 can return fewer candidates.
+        // The client-side total lookup deadline remains 8 seconds, and all providers
+        // continue to run in parallel, so this does not increase the panel's wait budget.
         String query = "title=" + encodeQuery(title)
                 + "&artist=" + encodeQuery(artist)
                 + "&duration=" + durationSeconds;
         if (!album.isEmpty()) query += "&album=" + encodeQuery(album);
-        query += "&fast=1";
         URI endpoint = URI.create("https://api.liriqo-alfarrizi.my.id/v1/lyrics?" + query);
         HttpRequest request = HttpRequest.newBuilder(endpoint)
                 .timeout(Duration.ofSeconds(14))
@@ -1598,6 +1612,8 @@ public final class SpotifyClient {
             }
         }
 
+        JsonObject responseMetadata = root.has("metadata") && root.get("metadata").isJsonObject()
+                ? root.getAsJsonObject("metadata") : null;
         JsonObject primary = root.has("primary") && root.get("primary").isJsonObject()
                 ? root.getAsJsonObject("primary") : null;
         List<JsonObject> candidates = new ArrayList<>();
@@ -1623,6 +1639,24 @@ public final class SpotifyClient {
         List<LyricLine> selectedTimed = List.of();
         JsonObject instrumentalCandidate = null;
         for (JsonObject candidate : candidates) {
+            JsonObject candidateMetadata = candidate.has("metadata") && candidate.get("metadata").isJsonObject()
+                    ? candidate.getAsJsonObject("metadata") : candidate;
+            String candidateTitle = firstNonBlank(
+                    metadataText(candidateMetadata, "title", "song", "track"),
+                    metadataText(responseMetadata, "title", "song", "track"));
+            String candidateArtist = firstNonBlank(
+                    metadataText(candidateMetadata, "artist", "artists", "artist_name"),
+                    metadataText(responseMetadata, "artist", "artists", "artist_name"));
+            long candidateDurationMs = metadataDurationMs(candidateMetadata);
+            if (candidateDurationMs <= 0L) candidateDurationMs = metadataDurationMs(responseMetadata);
+
+            if (!matchesTrackMetadata(title, artist, durationSeconds * 1000L,
+                    candidateTitle, candidateArtist, candidateDurationMs)) {
+                LOG.debug("Rejected LiriQo candidate with mismatched metadata for {} / {}",
+                        title, artist);
+                continue;
+            }
+
             List<LyricLine> timed = parseLiriQoTimedLines(candidate);
             if (!timed.isEmpty()) {
                 selected = candidate;
@@ -1667,6 +1701,197 @@ public final class SpotifyClient {
         }
         lines.sort(java.util.Comparator.comparingLong(LyricLine::timeMs));
         return lines;
+    }
+
+
+    private static boolean matchesTrackMetadata(String expectedTitle, String expectedArtist,
+                                                 long expectedDurationMs, JsonObject metadata) {
+        if (metadata == null) return false;
+        return matchesTrackMetadata(expectedTitle, expectedArtist, expectedDurationMs,
+                metadataText(metadata, "title", "song", "track"),
+                metadataText(metadata, "artist", "artists", "artist_name"),
+                metadataDurationMs(metadata));
+    }
+
+    private static boolean matchesTrackMetadata(String expectedTitle, String expectedArtist,
+                                                 long expectedDurationMs, String returnedTitle,
+                                                 String returnedArtist, long returnedDurationMs) {
+        if (expectedTitle == null || expectedTitle.isBlank()
+                || expectedArtist == null || expectedArtist.isBlank()
+                || returnedTitle == null || returnedTitle.isBlank()
+                || returnedArtist == null || returnedArtist.isBlank()) {
+            return false;
+        }
+        if (!sameTrackTitle(expectedTitle, returnedTitle)
+                || !sameTrackArtist(expectedArtist, returnedArtist)) {
+            return false;
+        }
+        if (expectedDurationMs > 0L && returnedDurationMs > 0L) {
+            long toleranceMs = Math.max(5_000L, Math.round(expectedDurationMs * 0.04d));
+            if (Math.abs(expectedDurationMs - returnedDurationMs) > toleranceMs) return false;
+        }
+        return true;
+    }
+
+    private static String metadataText(JsonObject object, String... keys) {
+        if (object == null) return "";
+        for (String key : keys) {
+            JsonElement value = object.get(key);
+            if (value == null || value.isJsonNull()) continue;
+            if (value.isJsonPrimitive()) {
+                String text = value.getAsString().trim();
+                if (!text.isEmpty()) return text;
+            } else if (value.isJsonArray()) {
+                List<String> names = new ArrayList<>();
+                for (JsonElement element : value.getAsJsonArray()) {
+                    if (element == null || element.isJsonNull()) continue;
+                    String name = "";
+                    if (element.isJsonPrimitive()) name = element.getAsString().trim();
+                    else if (element.isJsonObject()) {
+                        name = metadataText(element.getAsJsonObject(), "name", "artist", "title");
+                    }
+                    if (!name.isBlank()) names.add(name);
+                }
+                if (!names.isEmpty()) return String.join(", ", names);
+            } else if (value.isJsonObject()) {
+                String nested = metadataText(value.getAsJsonObject(), "name", "artist", "title");
+                if (!nested.isBlank()) return nested;
+            }
+        }
+        return "";
+    }
+
+    private static long metadataDurationMs(JsonObject object) {
+        if (object == null) return 0L;
+        for (String key : new String[]{"duration_ms", "durationMs", "duration"}) {
+            JsonElement value = object.get(key);
+            if (value == null || value.isJsonNull() || !value.isJsonPrimitive()) continue;
+            try {
+                String raw = value.getAsString().trim();
+                if (raw.isEmpty()) continue;
+                if (raw.contains(":")) {
+                    String[] parts = raw.split(":");
+                    long seconds = 0L;
+                    for (String part : parts) seconds = seconds * 60L + Long.parseLong(part);
+                    return seconds * 1000L;
+                }
+                double number = Double.parseDouble(raw);
+                if (!Double.isFinite(number) || number <= 0d) continue;
+                boolean explicitlyMs = key.endsWith("_ms") || key.endsWith("Ms");
+                return Math.round(explicitlyMs || number > 10_000d ? number : number * 1000d);
+            } catch (RuntimeException ignored) {
+                // Try another documented duration field.
+            }
+        }
+        return 0L;
+    }
+
+    private static String firstNonBlank(String first, String second) {
+        return first != null && !first.isBlank() ? first : (second == null ? "" : second);
+    }
+
+    private static String extractLrcTag(String lrc, String tag) {
+        if (lrc == null || lrc.isBlank()) return "";
+        Matcher matcher = Pattern.compile("(?i)\\[" + Pattern.quote(tag) + ":([^\\]]*)\\]").matcher(lrc);
+        return matcher.find() ? matcher.group(1).trim() : "";
+    }
+
+    private static boolean sameTrackTitle(String expected, String actual) {
+        Set<String> expectedForms = comparisonForms(expected);
+        Set<String> actualForms = comparisonForms(actual);
+        for (String left : expectedForms) {
+            for (String right : actualForms) {
+                if (left.equals(right)) return true;
+                // Do not accept extra title tokens such as "remix", "live" or "slowed".
+                if (left.indexOf(' ') >= 0 && right.indexOf(' ') >= 0
+                        && tokenDiceSimilarity(left, right) >= 0.82d) return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean sameTrackArtist(String expected, String actual) {
+        String[] expectedParts = expected.split("[,&;/]+");
+        String[] actualParts = actual.split("[,&;/]+");
+        for (String expectedPart : expectedParts) {
+            Set<String> expectedForms = comparisonForms(expectedPart);
+            for (String actualPart : actualParts) {
+                Set<String> actualForms = comparisonForms(actualPart);
+                for (String left : expectedForms) {
+                    for (String right : actualForms) {
+                        if (left.equals(right)) return true;
+                        if (editSimilarity(left, right) >= 0.88d) return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    private static Set<String> comparisonForms(String value) {
+        Set<String> forms = new HashSet<>();
+        if (value == null || value.isBlank()) return forms;
+        String normalized = Normalizer.normalize(value.toLowerCase(java.util.Locale.ROOT),
+                Normalizer.Form.NFKD).replaceAll("\\p{M}+", "");
+        normalized = normalized.replaceAll("\\b(?:feat(?:uring)?|ft)\\.?\\s+.*$", " ");
+        normalized = normalized.replaceAll("[^\\p{L}\\p{N}]+", " ")
+                .trim().replaceAll("\\s+", " ");
+        if (!normalized.isEmpty()) {
+            forms.add(normalized);
+            String transliterated = transliterateCyrillic(normalized);
+            if (!transliterated.equals(normalized)) forms.add(transliterated);
+        }
+        return forms;
+    }
+
+    private static String transliterateCyrillic(String value) {
+        StringBuilder result = new StringBuilder(value.length() + 8);
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            result.append(switch (c) {
+                case 'а' -> "a"; case 'б' -> "b"; case 'в' -> "v"; case 'г' -> "g";
+                case 'д' -> "d"; case 'е', 'э' -> "e"; case 'ё' -> "yo"; case 'ж' -> "zh";
+                case 'з' -> "z"; case 'и', 'й' -> "i"; case 'к' -> "k"; case 'л' -> "l";
+                case 'м' -> "m"; case 'н' -> "n"; case 'о' -> "o"; case 'п' -> "p";
+                case 'р' -> "r"; case 'с' -> "s"; case 'т' -> "t"; case 'у' -> "u";
+                case 'ф' -> "f"; case 'х' -> "kh"; case 'ц' -> "ts"; case 'ч' -> "ch";
+                case 'ш' -> "sh"; case 'щ' -> "shch"; case 'ъ', 'ь' -> "";
+                case 'ы' -> "y"; case 'ю' -> "yu"; case 'я' -> "ya";
+                case 'і' -> "i"; case 'ї' -> "yi"; case 'є' -> "ye"; case 'ґ' -> "g";
+                default -> String.valueOf(c);
+            });
+        }
+        return result.toString();
+    }
+
+    private static double tokenDiceSimilarity(String first, String second) {
+        Set<String> a = new HashSet<>(List.of(first.split(" ")));
+        Set<String> b = new HashSet<>(List.of(second.split(" ")));
+        if (a.isEmpty() || b.isEmpty()) return 0d;
+        int common = 0;
+        for (String token : a) if (b.contains(token)) common++;
+        return (2d * common) / (a.size() + b.size());
+    }
+
+    private static double editSimilarity(String first, String second) {
+        if (first.equals(second)) return 1d;
+        int max = Math.max(first.length(), second.length());
+        if (max == 0) return 1d;
+        int[] previous = new int[second.length() + 1];
+        int[] current = new int[second.length() + 1];
+        for (int j = 0; j <= second.length(); j++) previous[j] = j;
+        for (int i = 1; i <= first.length(); i++) {
+            current[0] = i;
+            for (int j = 1; j <= second.length(); j++) {
+                int cost = first.charAt(i - 1) == second.charAt(j - 1) ? 0 : 1;
+                current[j] = Math.min(Math.min(current[j - 1] + 1, previous[j] + 1),
+                        previous[j - 1] + cost);
+            }
+            int[] swap = previous;
+            previous = current;
+            current = swap;
+        }
+        return 1d - ((double) previous[second.length()] / max);
     }
 
     private static String encodeQuery(String value) {
