@@ -36,7 +36,7 @@
 
 ## Кэш
 
-RAM-кэш ограничен: до 64 МБ для основных изображений 256×256, до 24 МБ для уменьшенных вариантов и до 500 записей содержимого списков. Для медиатеки избранного и сохранённых эпизодов действует закрепление, чтобы очистка не ломала основные разделы. При достижении лимитов удаляются давно не использовавшиеся обычные списки и обложки.
+RAM-кэш ограничен: до 64 МБ для основных изображений, до 24 МБ для уменьшенных вариантов, до 500 записей содержимого списков, а также до 200 найденных синхронизированных текстов песен (не более примерно 8 МБ). Тексты хранятся только в оперативной памяти и повторно показываются сразу при возврате к уже прослушанному треку; при достижении лимитов давно не использовавшиеся записи вытесняются по LRU. Для медиатеки избранного и сохранённых эпизодов действует закрепление, чтобы очистка не ломала основные разделы.
 
 SSD-кэш создаётся только после `/spotifycache ssd on` в `.minecraft/config/spotify-panel-cache/`. В этой сборке на диск записываются только уменьшенные PNG-обложки; срок хранения — до одного часа, предел — 1500 файлов или 256 МБ. При выключенном SSD-кэше мод не читает и не записывает его файлы. Каталоги `tracks`, `lyrics` и `metadata` предусмотрены структурой, но в этой версии не используются для постоянного хранения данных Spotify.
 
@@ -56,4 +56,4 @@ Clicking a playlist icon opens the playlist and starts its first available track
 
 ### Lyrics providers
 
-LiriQo, Lyrica and Better Lyrics are queried concurrently. The panel accepts timestamped lines only and keeps the current result in RAM; lyrics are not written to the SSD cache. Before public distribution, verify the rights and terms needed to display lyrics returned by third-party providers.
+LiriQo, Lyrica and Better Lyrics are queried concurrently. The panel accepts timestamped lines only and keeps up to 200 found synced results in a bounded RAM LRU cache (approximately 8 MB maximum); returning to a cached track displays its lyrics without another provider request. Lyrics are never written to the SSD cache. Before public distribution, verify the rights and terms needed to display lyrics returned by third-party providers.

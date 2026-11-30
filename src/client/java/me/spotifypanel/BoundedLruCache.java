@@ -6,13 +6,20 @@ import java.util.function.ToLongFunction;
 
 /** Thread-safe access-ordered cache with a strict approximate memory-weight limit. */
 final class BoundedLruCache<K, V> {
+    private final int maxEntries;
     private final long maxWeight;
     private final ToLongFunction<V> weigher;
     private final LinkedHashMap<K, V> entries = new LinkedHashMap<>(32, 0.75f, true);
     private long currentWeight;
 
     BoundedLruCache(long maxWeight, ToLongFunction<V> weigher) {
+        this(Integer.MAX_VALUE, maxWeight, weigher);
+    }
+
+    BoundedLruCache(int maxEntries, long maxWeight, ToLongFunction<V> weigher) {
+        if (maxEntries <= 0) throw new IllegalArgumentException("maxEntries must be positive");
         if (maxWeight <= 0) throw new IllegalArgumentException("maxWeight must be positive");
+        this.maxEntries = maxEntries;
         this.maxWeight = maxWeight;
         this.weigher = weigher;
     }
@@ -44,7 +51,7 @@ final class BoundedLruCache<K, V> {
         entries.put(key, value);
         currentWeight += weight;
         var iterator = entries.entrySet().iterator();
-        while (currentWeight > maxWeight && iterator.hasNext()) {
+        while ((currentWeight > maxWeight || entries.size() > maxEntries) && iterator.hasNext()) {
             Map.Entry<K, V> eldest = iterator.next();
             currentWeight -= weightOf(eldest.getValue());
             iterator.remove();

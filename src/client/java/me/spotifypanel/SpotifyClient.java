@@ -62,7 +62,7 @@ public final class SpotifyClient {
 
     public enum LyricsStatus { IDLE, LOADING, FOUND, NOT_FOUND, INSTRUMENTAL, ERROR }
 
-    /** One active track's lyrics only. No per-track map or disk cache is kept. */
+    /** Timed lyrics are kept in a bounded in-memory LRU cache; they are never written to SSD. */
     public record LyricLine(long timeMs, String text) {}
     public record Lyrics(String trackUri, LyricsStatus status, boolean instrumental,
                          List<String> plainLines, List<LyricLine> syncedLines, String message) {
@@ -166,10 +166,10 @@ public final class SpotifyClient {
 
     /** Команды управления идут строго по очереди, чтобы громкость/перемотка не приходили в перепутанном порядке. */
     /** One coordinator plus three independent provider workers. */
-    // Providers can cold-start or take much longer than a typical warm request.
-    // Keep the whole race open long enough for the slowest supported provider.
-    private static final long LYRICS_MAX_SEARCH_MS = 32_000L;
-    private static final long LYRICS_RETRY_DELAY_MS = 7_000L;
+    // Keep the user-facing search bounded; latency-first providers can win immediately,
+    // while slow providers are cancelled when this budget expires.
+    private static final long LYRICS_MAX_SEARCH_MS = 8_000L;
+    private static final long LYRICS_RETRY_DELAY_MS = 3_000L;
     private static final int MAX_LYRICS_AUTO_RETRIES = 1;
     private final ExecutorService lyricsExecutor = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "spotifypanel-lyrics-coordinator");
@@ -187,6 +187,10 @@ public final class SpotifyClient {
     private final AtomicLong lyricsRequestSequence = new AtomicLong();
     private volatile String lyricsRequestedUri = "";
     private volatile Lyrics lyrics = Lyrics.empty();
+    private static final int MAX_CACHED_LYRICS_TRACKS = 200;
+    private static final long MAX_CACHED_LYRICS_BYTES = 8L * 1024L * 1024L;
+    private final BoundedLruCache<String, Lyrics> lyricsRamCache = new BoundedLruCache<>(
+            MAX_CACHED_LYRICS_TRACKS, MAX_CACHED_LYRICS_BYTES, SpotifyClient::estimateLyricsWeight);
     // Provider cooldowns are shared across track changes; honor Retry-After per service.
     private volatile long liriqoCooldownUntilMs;
     private volatile long lyricaCooldownUntilMs;
@@ -300,16 +304,37 @@ public final class SpotifyClient {
             clearOptimisticTrack();
             return;
         }
-        optimisticTrack = new Track(item.title(), item.artists(), item.coverUrl(),
+        Track selected = new Track(item.title(), item.artists(), item.coverUrl(),
                 item.durationMs(), uri, item.albumName());
+        optimisticTrack = selected;
         optimisticTrackUri = uri;
         optimisticTrackUntilMs = optimisticTrackSetAtMs + 5_000L;
+
+        // Start fetching as soon as the user selects a track instead of waiting for
+        // the next /me/player poll to confirm the new URI. The optimistic selection
+        // is used as a temporary validity guard until Spotify confirms playback.
+        if (uri.startsWith("spotify:track:")) {
+            requestLyricsForTrack(selected);
+        } else {
+            // Episodes do not have track lyrics; do not leave the previous song's
+            // lyrics visible beside the newly selected episode.
+            clearCurrentLyrics();
+        }
     }
 
     private void clearOptimisticTrack() {
+        Track pending = optimisticTrack;
         optimisticTrack = null;
         optimisticTrackUri = "";
         optimisticTrackUntilMs = 0L;
+        if (pending != null && pending.uri().equals(lyricsRequestedUri)) {
+            Track actual = snapshot.track();
+            if (actual == null || !pending.uri().equals(actual.uri())) {
+                // The optimistic play request failed or was abandoned. Cancel its
+                // in-flight search without deleting any successfully cached lyrics.
+                clearCurrentLyrics();
+            }
+        }
     }
 
     private void cancelLikedAdvanceTask() {
@@ -642,10 +667,28 @@ public final class SpotifyClient {
                 actual.device(), actual.volume(), actual.shuffle(), actual.repeat(), "");
     }
 
-    /** Lyrics for the currently playing track only. Previous tracks are never cached. */
+    /** Lyrics for the currently playing track. Previous synced results remain in bounded RAM LRU. */
     public Lyrics lyrics() { return lyrics; }
 
-    /** Clears bounded in-memory artwork, library-item and HTTP response caches. */
+    private static long estimateLyricsWeight(Lyrics value) {
+        long weight = 128L;
+        weight += (long) value.trackUri().length() * 2L;
+        weight += (long) value.message().length() * 2L;
+        for (String line : value.plainLines()) {
+            weight += 40L + (long) line.length() * 2L;
+        }
+        for (LyricLine line : value.syncedLines()) {
+            weight += 48L + (long) line.text().length() * 2L;
+        }
+        return weight;
+    }
+
+    private static boolean isCacheableLyrics(Lyrics value) {
+        return value != null && value.status() == LyricsStatus.FOUND
+                && !value.syncedLines().isEmpty();
+    }
+
+    /** Clears all bounded in-memory artwork, lyrics, library-item and HTTP response caches. */
     public void clearRamCaches() {
         rawCache.clear();
         mosaics.clear();
@@ -653,6 +696,7 @@ public final class SpotifyClient {
         coverRetryAtMs.clear();
         coverAttempts.clear();
         completedCoverUrls.clear();
+        lyricsRamCache.clear();
         libraryHttpCache.clear();
         synchronized (itemCacheLock) {
             itemErrors.clear();
@@ -666,11 +710,15 @@ public final class SpotifyClient {
     public String ramCacheSummary() {
         double rawMb = rawCache.currentWeight() / (1024.0 * 1024.0);
         double mosaicMb = mosaics.currentWeight() / (1024.0 * 1024.0);
+        double lyricsMb = lyricsRamCache.currentWeight() / (1024.0 * 1024.0);
         return "Обложки: " + rawCache.size() + " основных / " + mosaics.size()
                 + " уменьшенных, "
                 + String.format(java.util.Locale.ROOT, "%.1f + %.1f МБ", rawMb, mosaicMb)
-                + " из 64 + 24 МБ; записи треков/списков: " + cachedItemRecordCount()
-                + " (LRU-лимит " + MAX_CACHED_ITEM_RECORDS + "; избранное и сохранённые эпизоды закреплены)";
+                + " из 64 + 24 МБ; тексты: " + lyricsRamCache.size() + "/"
+                + MAX_CACHED_LYRICS_TRACKS + " треков ("
+                + String.format(java.util.Locale.ROOT, "%.2f МБ", lyricsMb) + " из 8 МБ); записи треков/списков: "
+                + cachedItemRecordCount() + " (LRU-лимит " + MAX_CACHED_ITEM_RECORDS
+                + "; избранное и сохранённые эпизоды закреплены)";
     }
 
     public List<Playlist> playlists() { return playlists; }
@@ -1094,15 +1142,35 @@ public final class SpotifyClient {
             return;
         }
         String uri = track.uri();
-        if (uri.equals(lyricsRequestedUri)) return;
+        boolean sameUri = uri.equals(lyricsRequestedUri);
+        if (sameUri) {
+            Future<?> active = lyricsFuture;
+            ScheduledFuture<?> scheduledRetry = lyricsRetryFuture;
+            if (isCacheableLyrics(lyrics) && uri.equals(lyrics.trackUri())) return;
+            if (active != null && !active.isDone()) return;
+            if (scheduledRetry != null && !scheduledRetry.isDone()) return;
+            // A completed lookup may have been discarded because Spotify had not yet
+            // confirmed the optimistic selection. Allow the same URI to start again.
+        }
+
         lyricsRequestedUri = uri;
         long requestId = lyricsRequestSequence.incrementAndGet();
         Future<?> previous = lyricsFuture;
         if (previous != null) previous.cancel(true);
         ScheduledFuture<?> oldRetry = lyricsRetryFuture;
         if (oldRetry != null) oldRetry.cancel(false);
+        lyricsFuture = null;
         lyricsRetryFuture = null;
         lyricsResumeRetryAfterMs = 0L;
+
+        // A previously found synced result is shown immediately; no provider request is made.
+        Lyrics cached = lyricsRamCache.get(uri);
+        if (cached != null && isCacheableLyrics(cached)) {
+            lyrics = cached;
+            LOG.debug("Using cached synced lyrics for {} ({} timed lines)",
+                    track.title(), cached.syncedLines().size());
+            return;
+        }
         submitLyricsLookup(track, requestId, 0);
     }
 
@@ -1121,6 +1189,14 @@ public final class SpotifyClient {
         submitLyricsLookup(track, requestId, 0);
     }
 
+    private boolean isLyricsTrackCurrent(String uri) {
+        Snapshot actual = snapshot;
+        if (actual.track() != null && uri.equals(actual.track().uri())) return true;
+        Track pending = optimisticTrack;
+        return pending != null && uri.equals(pending.uri())
+                && System.currentTimeMillis() < optimisticTrackUntilMs;
+    }
+
     private void submitLyricsLookup(Track track, long requestId, int retryAttempt) {
         String uri = track.uri();
         if (requestId != lyricsRequestSequence.get()) return;
@@ -1131,15 +1207,17 @@ public final class SpotifyClient {
             lyricsFuture = lyricsExecutor.submit(() -> {
                 if (requestId != lyricsRequestSequence.get()) return;
                 Lyrics result = fetchLyrics(track, requestId);
-                if (requestId != lyricsRequestSequence.get()
-                        || snapshot.track() == null || !uri.equals(snapshot.track().uri())) return;
+                if (requestId != lyricsRequestSequence.get() || !isLyricsTrackCurrent(uri)) return;
+
+                if (isCacheableLyrics(result)) {
+                    lyricsRamCache.put(uri, result);
+                }
 
                 if (retryAttempt < MAX_LYRICS_AUTO_RETRIES && shouldRetryLyricsLookup(result)) {
                     lyrics = new Lyrics(uri, LyricsStatus.LOADING, false, List.of(), List.of(),
                             "Источники временно не ответили. Повторяем поиск...");
                     lyricsRetryFuture = exec.schedule(() -> {
-                        if (requestId == lyricsRequestSequence.get()
-                                && snapshot.track() != null && uri.equals(snapshot.track().uri())) {
+                        if (requestId == lyricsRequestSequence.get() && isLyricsTrackCurrent(uri)) {
                             submitLyricsLookup(track, requestId, retryAttempt + 1);
                         }
                     }, LYRICS_RETRY_DELAY_MS, TimeUnit.MILLISECONDS);
@@ -1159,13 +1237,19 @@ public final class SpotifyClient {
     }
 
     private static boolean shouldRetryLyricsLookup(Lyrics result) {
-        if (result == null) return true;
-        if (result.status() == LyricsStatus.NOT_FOUND) return true;
-        if (result.status() != LyricsStatus.ERROR) return false;
+        // A genuine no-match is final for this pass; repeating every provider lookup
+        // after a delay only makes the panel appear stuck. Retry transient failures only.
+        if (result == null || result.status() != LyricsStatus.ERROR) return false;
         String message = result.message().toLowerCase(java.util.Locale.ROOT);
-        // Authentication and rate-limit responses are not fixed by an immediate retry.
+        // Authentication, rate limits and provider cooldowns will not improve by
+        // immediately repeating the same request.
         return !message.contains("401") && !message.contains("403")
-                && !message.contains("429") && !message.contains("ограничил запросы");
+                && !message.contains("http 4")
+                && !message.contains("unauthorized") && !message.contains("forbidden")
+                && !message.contains("api key") && !message.contains("429")
+                && !message.contains("ограничил запросы")
+                && !message.contains("temporarily rate-limited")
+                && !message.contains("временно ограничил");
     }
 
     private Lyrics fetchLyrics(Track track, long requestId) {
@@ -1253,7 +1337,9 @@ public final class SpotifyClient {
     private static boolean isProviderAuthorizationError(String message) {
         if (message == null) return false;
         String normalized = message.toLowerCase(java.util.Locale.ROOT);
-        return normalized.contains("401") || normalized.contains("unauthorized")
+        return normalized.contains("401") || normalized.contains("403")
+                || normalized.contains("unauthorized") || normalized.contains("forbidden")
+                || normalized.contains("отклонил запрос")
                 || normalized.contains("api key") || normalized.contains("api-key");
     }
 
@@ -1261,14 +1347,20 @@ public final class SpotifyClient {
     private interface LyricsLookup { Lyrics run() throws Exception; }
 
     private Lyrics fetchProviderSafely(String uri, String provider, LyricsLookup lookup) {
+        long startedNanos = System.nanoTime();
         try {
-            return lookup.run();
+            Lyrics result = lookup.run();
+            long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNanos);
+            LOG.debug("{} lyrics lookup finished in {} ms: {} ({} synced lines)",
+                    provider, elapsedMs, result.status(), result.syncedLines().size());
+            return result;
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
             return new Lyrics(uri, LyricsStatus.ERROR, false, List.of(), List.of(),
                     provider + ": запрос отменён");
         } catch (Exception failure) {
-            LOG.debug("{} lyrics lookup failed", provider, failure);
+            long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNanos);
+            LOG.debug("{} lyrics lookup failed after {} ms", provider, elapsedMs, failure);
             return new Lyrics(uri, LyricsStatus.ERROR, false, List.of(), List.of(),
                     provider + " временно недоступен: " + errText(failure));
         }
@@ -1446,24 +1538,26 @@ public final class SpotifyClient {
     /** Fetch and normalize LiriQo's multi-provider response. */
     private Lyrics fetchLyricsFromLiriQo(String uri, String title, String artist,
                                          String album, long durationSeconds) throws Exception {
-        // Completeness mode returns the full ranked candidate list, so a plain-only
-        // primary result cannot hide a synced candidate from another upstream source.
-        // Lyrica and Better Lyrics still run in parallel as independent fallbacks.
+        // Keep LiriQo in its fast default mode. full=1 waits for the full set of
+        // upstream providers and can add substantial latency; Lyrica and Better
+        // Lyrics already run in parallel as independent fallbacks.
         String query = "title=" + encodeQuery(title)
                 + "&artist=" + encodeQuery(artist)
                 + "&duration=" + durationSeconds;
         if (!album.isEmpty()) query += "&album=" + encodeQuery(album);
-        query += "&full=1";
+        query += "&fast=1";
         URI endpoint = URI.create("https://api.liriqo-alfarrizi.my.id/v1/lyrics?" + query);
         HttpRequest request = HttpRequest.newBuilder(endpoint)
-                .timeout(Duration.ofSeconds(30))
+                .timeout(Duration.ofSeconds(14))
                 .header("Accept", "application/json")
                 .header("User-Agent", "SpotifyPanelMod/1.0 (LiriQo lyrics integration)")
                 .GET().build();
 
         long now = System.currentTimeMillis();
-        long waitUntil = liriqoCooldownUntilMs;
-        if (waitUntil > now) Thread.sleep(waitUntil - now);
+        if (liriqoCooldownUntilMs > now) {
+            return new Lyrics(uri, LyricsStatus.ERROR, false, List.of(), List.of(),
+                    "LiriQo временно ограничил запросы");
+        }
 
         HttpResponse<String> response = Net.http().send(request, HttpResponse.BodyHandlers.ofString());
         if (response.statusCode() == 429 || response.statusCode() == 503) {
