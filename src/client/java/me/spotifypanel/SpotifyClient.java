@@ -1472,11 +1472,11 @@ public final class SpotifyClient {
         if (lrc.isBlank()) lrc = str(root, "lrc");
         String returnedTitle = extractLrcTag(lrc, "ti");
         String returnedArtist = extractLrcTag(lrc, "ar");
-        if (!matchesTrackMetadata(title, artist, durationSeconds * 1000L,
-                returnedTitle, returnedArtist, 0L)) {
-            LOG.debug("Rejected Better Lyrics/Kugou result because its LRC title/artist tags are missing or mismatched");
+        if ((!returnedTitle.isBlank() && !sameTrackTitle(title, returnedTitle))
+                || (!returnedArtist.isBlank() && !sameTrackArtist(artist, returnedArtist))) {
+            LOG.debug("Rejected Better Lyrics/Kugou result because its available LRC title/artist tags do not match");
             return new Lyrics(uri, LyricsStatus.NOT_FOUND, false, List.of(), List.of(),
-                    "Better Lyrics вернул текст без подтверждённого совпадения названия и исполнителя");
+                    "Better Lyrics вернул текст другого трека; совпадение отклонено");
         }
         LrcResult result = parseLrc(lrc);
         if (result.syncedLines().isEmpty()) {
