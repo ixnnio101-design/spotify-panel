@@ -1796,7 +1796,7 @@ public final class SpotifyClient {
             long candidateDurationMs = metadataDurationMs(candidateMetadata);
             if (candidateDurationMs <= 0L) candidateDurationMs = metadataDurationMs(responseMetadata);
             String candidateIsrc = str(candidateMetadata, "isrc");
-            if (candidateIsrc.isBlank() && candidate == primary) {
+            if (candidateIsrc.isBlank() && candidate == primary && responseMetadata != null) {
                 candidateIsrc = str(responseMetadata, "isrc");
             }
             boolean exactIsrc = !isrc.isBlank() && !candidateIsrc.isBlank()
