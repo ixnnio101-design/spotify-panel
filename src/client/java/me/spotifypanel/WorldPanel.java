@@ -5,6 +5,8 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import net.fabricmc.fabric.api.client.rendering.v1.world.WorldRenderContext;
 import net.fabricmc.fabric.api.client.rendering.v1.world.WorldRenderEvents;
+import net.fabricmc.fabric.api.event.player.AttackBlockCallback;
+import net.fabricmc.fabric.api.event.player.AttackEntityCallback;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.textures.AddressMode;
 import com.mojang.blaze3d.textures.FilterMode;
@@ -21,6 +23,7 @@ import net.minecraft.client.texture.NativeImage;
 import net.minecraft.client.texture.NativeImageBackedTexture;
 import net.minecraft.client.util.math.MatrixStack;
 import net.minecraft.util.Identifier;
+import net.minecraft.util.ActionResult;
 import net.minecraft.util.math.Vec3d;
 import org.joml.Matrix4f;
 import org.lwjgl.glfw.GLFW;
@@ -199,6 +202,18 @@ public final class WorldPanel {
             "/assets/spotify-panel/textures/gui/volume_speaker_high.png");
 
     private static final List<ModelPart> MODEL_PARTS = loadBlockbenchModel();
+
+    // Interaction mode captures the current world position once; only the panel's yaw
+    // changes afterwards so its front remains directed toward the player.
+    private static boolean interactionMode;
+    private static boolean lockCapturePending;
+    private static boolean lockedPositionSet;
+    private static double lockedX, lockedY, lockedZ;
+    private static double lockedFacingYaw;
+    private static boolean lockedFacingInitialized;
+    private static long lastLockedFacingNs;
+    private static volatile boolean crosshairOnPanel;
+    private static double lastPanelWx, lastPanelWz, lastPanelNx, lastPanelNz;
     private static boolean wasLeftDown;
     private static boolean panelWasVisible;
     private static boolean bodyYawInitialized;
@@ -266,7 +281,43 @@ public final class WorldPanel {
     }
 
     public static void register() {
-        if (ENABLED) WorldRenderEvents.BEFORE_TRANSLUCENT.register(WorldPanel::draw);
+        if (!ENABLED) return;
+        WorldRenderEvents.BEFORE_TRANSLUCENT.register(WorldPanel::draw);
+        AttackBlockCallback.EVENT.register((player, world, hand, pos, direction) ->
+                shouldConsumeAttack() ? ActionResult.FAIL : ActionResult.PASS);
+        AttackEntityCallback.EVENT.register((player, world, hand, entity, hitResult) ->
+                shouldConsumeAttack() ? ActionResult.FAIL : ActionResult.PASS);
+    }
+
+    public static void toggleInteractionMode() {
+        if (SpotifyPanelMod.config == null || !SpotifyPanelMod.config.visible) return;
+        interactionMode = !interactionMode;
+        if (interactionMode) {
+            lockCapturePending = true;
+            lockedPositionSet = false;
+            lockedFacingInitialized = false;
+            SpotifyPanelMod.say("Режим управления панелью включён");
+        } else {
+            lockCapturePending = false;
+            lockedPositionSet = false;
+            lockedFacingInitialized = false;
+            crosshairOnPanel = false;
+            dragMode = DRAG_NONE;
+            lastDragSeekMs = -1;
+            lastDragVolume = -1;
+            wasLeftDown = false;
+            SpotifyPanelMod.say("Режим управления панелью выключен");
+        }
+    }
+
+    public static boolean isInteractionMode() {
+        return interactionMode;
+    }
+
+    /** Prevents normal block/entity attacks only while the crosshair is over this panel. */
+    public static boolean shouldConsumeAttack() {
+        MinecraftClient mc = MinecraftClient.getInstance();
+        return interactionMode && crosshairOnPanel && mc.currentScreen == null;
     }
 
     private static List<ModelPart> loadBlockbenchModel() {
@@ -324,6 +375,7 @@ public final class WorldPanel {
         MinecraftClient mc = MinecraftClient.getInstance();
         if (!SpotifyPanelMod.config.visible || mc.player == null || mc.world == null) {
             panelWasVisible = false;
+            crosshairOnPanel = false;
             if (SpotifyPanelMod.spotify != null) SpotifyPanelMod.spotify.setVisibleSelection(null);
             wasLeftDown = false;
             dragMode = DRAG_NONE;
@@ -363,21 +415,63 @@ public final class WorldPanel {
         }
         lastBodyYawUpdateNs = now;
 
-        double bodyRad = Math.toRadians(smoothedBodyYaw);
-        double fx = -Math.sin(bodyRad), fz = Math.cos(bodyRad);
-        double rx = -Math.cos(bodyRad), rz = -Math.sin(bodyRad);
         boolean firstPerson = mc.options.getPerspective().isFirstPerson();
         Vec3d anchor = firstPerson ? cameraPos : body;
-        double cx = anchor.x + fx * AHEAD;
-        double cz = anchor.z + fz * AHEAD;
-        // The camera offset matches the old torso anchor's average eye-height offset (about -0.34 m).
-        // Third-person keeps the original body-height placement so the panel remains ahead of the model.
+        // In normal mode the panel follows the player's body as before.
+        double followRad = Math.toRadians(smoothedBodyYaw);
+        double followFx = -Math.sin(followRad), followFz = Math.cos(followRad);
+        double cx = anchor.x + followFx * AHEAD;
+        double cz = anchor.z + followFz * AHEAD;
         double centerY = firstPerson ? cameraPos.y + CAMERA_Y_OFFSET : body.y + 1.28;
-        // The flat panel still faces back toward the player's torso, with no extra side offset or tilt.
+
+        double panelYaw = smoothedBodyYaw;
+        if (interactionMode) {
+            // Capture the current follow position exactly once when the mode is enabled.
+            if (lockCapturePending || !lockedPositionSet) {
+                lockedX = cx;
+                lockedY = centerY;
+                lockedZ = cz;
+                lockedPositionSet = true;
+                lockCapturePending = false;
+                lockedFacingYaw = smoothedBodyYaw;
+                lockedFacingInitialized = true;
+                lastLockedFacingNs = now;
+            }
+
+            // Keep the panel's center fixed in world coordinates. Rotate only around
+            // the vertical axis so its front continuously faces the player's position.
+            double toPlayerX = body.x - lockedX;
+            double toPlayerZ = body.z - lockedZ;
+            if (Math.hypot(toPlayerX, toPlayerZ) > 1.0e-4) {
+                double targetFacingYaw = Math.toDegrees(Math.atan2(toPlayerX, -toPlayerZ));
+                if (!lockedFacingInitialized) {
+                    lockedFacingYaw = targetFacingYaw;
+                    lockedFacingInitialized = true;
+                } else {
+                    double facingDt = Math.min(0.1, Math.max(0.0,
+                            (now - lastLockedFacingNs) / 1_000_000_000.0));
+                    double facingError = ((targetFacingYaw - lockedFacingYaw + 540.0) % 360.0) - 180.0;
+                    lockedFacingYaw += facingError * (1.0 - Math.exp(-facingDt * 16.0));
+                }
+            }
+            lastLockedFacingNs = now;
+            panelYaw = lockedFacingYaw;
+            cx = lockedX;
+            centerY = lockedY;
+            cz = lockedZ;
+        }
+
+        double bodyRad = Math.toRadians(panelYaw);
+        double fx = -Math.sin(bodyRad), fz = Math.cos(bodyRad);
+        double rx = -Math.cos(bodyRad), rz = -Math.sin(bodyRad);
         double wx = rx;
         double wz = rz;
         double nx = -fx;
         double nz = -fz;
+        lastPanelWx = wx;
+        lastPanelWz = wz;
+        lastPanelNx = nx;
+        lastPanelNz = nz;
 
         List<SpotifyClient.LibraryEntry> libraryEntries = SpotifyPanelMod.spotify.library();
         SpotifyClient.LibraryEntry selected = selectedLibraryEntry(libraryEntries);
@@ -477,7 +571,8 @@ public final class WorldPanel {
     private static Matrix4f buildStablePanelMatrix(MinecraftClient mc, ClientPlayerEntity player,
                                                     Matrix4f worldPositionMatrix) {
         Matrix4f stableMatrix = new Matrix4f(worldPositionMatrix);
-        if (!mc.options.getPerspective().isFirstPerson()
+        if (interactionMode
+                || !mc.options.getPerspective().isFirstPerson()
                 || !mc.options.getBobView().getValue()
                 || mc.getCameraEntity() != player) {
             return stableMatrix;
@@ -529,7 +624,8 @@ public final class WorldPanel {
             // the panel is visible in a world with chat open. Otherwise pass it to Minecraft.
             MinecraftClient mc = MinecraftClient.getInstance();
             boolean panelInputActive = SpotifyPanelMod.config.visible && mc.player != null
-                    && mc.world != null && mc.currentScreen instanceof ChatScreen;
+                    && mc.world != null && (mc.currentScreen instanceof ChatScreen
+                    || (interactionMode && mc.currentScreen == null));
             if (panelInputActive && scrollArea != 0) wheelDelta += yOffset;
             else if (previousScroll != null) previousScroll.invoke(window, xOffset, yOffset);
         });
@@ -622,14 +718,18 @@ public final class WorldPanel {
     private static void updateScrollArea(MinecraftClient mc, Vec3d cameraPos,
                                          double cx, double cy, double cz, double wx, double wz, double nx, double nz) {
         scrollArea = 0;
-        if (!(mc.currentScreen instanceof ChatScreen)) {
+        boolean chatOpen = mc.currentScreen instanceof ChatScreen;
+        boolean crosshairInput = interactionMode && mc.currentScreen == null;
+        if (!chatOpen && !crosshairInput) {
             wheelDelta = 0;
             return;
         }
         int sw = mc.getWindow().getScaledWidth();
         int sh = mc.getWindow().getScaledHeight();
-        double mx = mc.mouse.getX() * sw / (double) mc.getWindow().getWidth();
-        double my = mc.mouse.getY() * sh / (double) mc.getWindow().getHeight();
+        double mx = crosshairInput ? sw * 0.5
+                : mc.mouse.getX() * sw / (double) mc.getWindow().getWidth();
+        double my = crosshairInput ? sh * 0.5
+                : mc.mouse.getY() * sh / (double) mc.getWindow().getHeight();
         Vec3d ray = mouseRay(mc, mx, my, sw, sh);
         if (ray == null) return;
         Vec3d faceCenter = modelPoint(MODEL_OVERLAY_X, MODEL_CENTER_Y, 0, cx, cy, cz, wx, wz, nx, nz);
@@ -2301,13 +2401,17 @@ public final class WorldPanel {
                                     List<SpotifyClient.LibraryEntry> libraryEntries, SpotifyClient.LibraryEntry selected,
                                     List<SpotifyClient.Item> items) {
         boolean chatOpen = mc.currentScreen instanceof ChatScreen;
+        boolean crosshairInput = interactionMode && mc.currentScreen == null;
+        boolean inputAvailable = chatOpen || crosshairInput;
         long windowHandle = mc.getWindow().getHandle();
-        boolean down = chatOpen && GLFW.glfwGetMouseButton(windowHandle, GLFW.GLFW_MOUSE_BUTTON_LEFT) == GLFW.GLFW_PRESS;
+        boolean down = inputAvailable
+                && GLFW.glfwGetMouseButton(windowHandle, GLFW.GLFW_MOUSE_BUTTON_LEFT) == GLFW.GLFW_PRESS;
         boolean clicked = down && !wasLeftDown;
         boolean released = !down && wasLeftDown;
 
-        // If the chat closes while dragging, stop cleanly instead of keeping a stale drag state.
-        if (!chatOpen) {
+        // When neither chat input nor panel interaction is active, preserve vanilla mouse control.
+        if (!inputAvailable) {
+            crosshairOnPanel = false;
             searchFocused = false;
             finishSeekDrag(SpotifyPanelMod.spotify);
             dragMode = DRAG_NONE;
@@ -2319,10 +2423,13 @@ public final class WorldPanel {
 
         int sw = mc.getWindow().getScaledWidth();
         int sh = mc.getWindow().getScaledHeight();
-        double mx = mc.mouse.getX() * sw / (double) mc.getWindow().getWidth();
-        double my = mc.mouse.getY() * sh / (double) mc.getWindow().getHeight();
+        double mx = crosshairInput ? sw * 0.5
+                : mc.mouse.getX() * sw / (double) mc.getWindow().getWidth();
+        double my = crosshairInput ? sh * 0.5
+                : mc.mouse.getY() * sh / (double) mc.getWindow().getHeight();
         Vec3d ray = mouseRay(mc, mx, my, sw, sh);
         if (ray == null) {
+            crosshairOnPanel = false;
             if (released) {
                 finishSeekDrag(SpotifyPanelMod.spotify);
                 dragMode = DRAG_NONE;
@@ -2338,12 +2445,19 @@ public final class WorldPanel {
         // outside the bar and still clamp to 0% / 100% without losing the drag.
         double[] uv = intersectUvUnbounded(cameraPos, ray, faceCenter, wx, wz, nx, nz, MODEL_WIDTH, MODEL_HEIGHT);
         if (uv == null) {
+            crosshairOnPanel = false;
             if (released) {
                 finishSeekDrag(SpotifyPanelMod.spotify);
                 dragMode = DRAG_NONE;
                 lastDragSeekMs = -1;
                 lastDragVolume = -1;
             }
+            wasLeftDown = down;
+            return;
+        }
+        boolean insidePanel = uv[0] >= 0.0 && uv[0] <= 1.0 && uv[1] >= 0.0 && uv[1] <= 1.0;
+        crosshairOnPanel = crosshairInput && insidePanel;
+        if (crosshairInput && !insidePanel && dragMode == DRAG_NONE) {
             wasLeftDown = down;
             return;
         }
@@ -2407,8 +2521,12 @@ public final class WorldPanel {
 
         // The new dedicated Blockbench search element defines the centered input housing.
         if (tx >= px(-4.0) && tx <= px(4.0) && ty >= py(13.9) && ty <= py(12.85)) {
-            searchFocused = true;
-            if (tx >= px(3.35)) setSearchText("");
+            // Text entry still belongs to the chat-based search workflow. In crosshair
+            // mode this housing is intentionally not focusable, so gameplay keys remain safe.
+            if (chatOpen) {
+                searchFocused = true;
+                if (tx >= px(3.35)) setSearchText("");
+            }
             wasLeftDown = down;
             return;
         }
