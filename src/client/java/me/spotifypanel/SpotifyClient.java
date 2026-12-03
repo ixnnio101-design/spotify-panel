@@ -1274,8 +1274,13 @@ public final class SpotifyClient {
                     // fast=1 is latency-oriented and can return fewer candidates.
                     // On a miss, run one completeness-oriented full search in the
                     // remaining portion of this same deadline (never add a second wait).
-                    if (finished == liriQoFast && !fullLiriQoStarted
-                            && candidate != null && candidate.status() == LyricsStatus.NOT_FOUND) {
+                    boolean fastSearchMissed = candidate != null
+                            && (candidate.status() == LyricsStatus.NOT_FOUND
+                            || (candidate.status() == LyricsStatus.ERROR
+                            && !isProviderAuthorizationError(candidate.message())
+                            && !candidate.message().toLowerCase(java.util.Locale.ROOT).contains("ограничил")
+                            && !candidate.message().contains("429")));
+                    if (finished == liriQoFast && !fullLiriQoStarted && fastSearchMissed) {
                         fullLiriQoStarted = true;
                         Future<Lyrics> full = completion.submit(() -> fetchProviderSafely(
                                 uri, "LiriQo full", () -> fetchLyricsFromLiriQo(
