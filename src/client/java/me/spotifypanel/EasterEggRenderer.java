@@ -38,7 +38,7 @@ public final class EasterEggRenderer {
     private static final String GIF_RESOURCE =
             "/assets/spotify-panel/textures/misc/et_alien_easter_egg.gif";
 
-    private static final long FRAME_DURATION_NS = 125_000_000L; // 8 FPS
+    private static final long FRAME_DURATION_NS = 200_000_000L; // 5 FPS
     private static final long FADE_DURATION_NS = 900_000_000L;
     private static final double PANEL_DISTANCE = 18.0;
     private static final double PANEL_HEIGHT = 8.0;
