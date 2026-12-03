@@ -4,11 +4,13 @@ import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
 import net.minecraft.client.option.KeyBinding;
 import net.minecraft.client.util.InputUtil;
+import net.minecraft.util.Identifier;
 import org.lwjgl.glfw.GLFW;
 
 /** Rebindable keyboard shortcuts for the world-space Spotify panel. */
 public final class PanelControls {
-    private static final String CATEGORY = "key.category.spotify-panel.controls";
+    private static final KeyBinding.Category CATEGORY = KeyBinding.Category.create(
+            Identifier.of("spotify-panel", "controls"));
 
     private static KeyBinding toggleMode;
     private static KeyBinding previousTrack;
