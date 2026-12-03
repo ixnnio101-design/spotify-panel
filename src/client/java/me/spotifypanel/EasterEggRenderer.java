@@ -1,6 +1,5 @@
 package me.spotifypanel;
 
-import com.mojang.blaze3d.systems.RenderSystem;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.render.Camera;
 import net.minecraft.client.render.LightmapTextureManager;
@@ -185,7 +184,6 @@ public final class EasterEggRenderer {
                 first.getHeight(),
                 false
         );
-        texture.setFilter(true, false);
         client.getTextureManager().registerTexture(TEXTURE_ID, texture);
         uploadFrame(0);
         uploadedFrame = 0;
