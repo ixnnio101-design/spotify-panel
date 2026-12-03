@@ -21,6 +21,8 @@ import javax.imageio.ImageReader;
 import javax.imageio.stream.ImageInputStream;
 import java.awt.image.BufferedImage;
 import java.io.InputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
@@ -35,8 +37,8 @@ import java.util.Locale;
 public final class EasterEggRenderer {
     private static final Identifier TEXTURE_ID =
             Identifier.of("spotify-panel", "dynamic/e_t_alien_easter_egg");
-    private static final String GIF_RESOURCE =
-            "/assets/spotify-panel/textures/misc/et_alien_easter_egg.gif";
+    private static final Path GIF_PATH =
+            Path.of("config", "spotify-panel", "et_alien_easter_egg.gif");
 
     private static final long FRAME_DURATION_NS = 33_333_333L; // 30 FPS
     private static final long FADE_DURATION_NS = 900_000_000L;
@@ -131,8 +133,7 @@ public final class EasterEggRenderer {
         if (loadAttempted) return false;
         loadAttempted = true;
 
-        try (InputStream stream = EasterEggRenderer.class.getResourceAsStream(GIF_RESOURCE)) {
-            if (stream == null) throw new IllegalStateException("Missing resource " + GIF_RESOURCE);
+        try (InputStream stream = Files.newInputStream(GIF_PATH)) {
             try (ImageInputStream imageInput = ImageIO.createImageInputStream(stream)) {
                 if (imageInput == null) throw new IllegalStateException("Could not open GIF image stream");
                 Iterator<ImageReader> readers = ImageIO.getImageReadersByFormatName("gif");
@@ -166,7 +167,8 @@ public final class EasterEggRenderer {
                 }
             }
         } catch (Exception exception) {
-            System.err.println("[SpotifyPanel] Could not load E.T. easter egg GIF: " + exception.getMessage());
+            System.err.println("[SpotifyPanel] Could not load E.T. easter egg GIF at "
+                    + GIF_PATH.toAbsolutePath() + ": " + exception.getMessage());
             return false;
         }
 
