@@ -27,6 +27,7 @@ public class SpotifyPanelMod implements ClientModInitializer {
         SpotifyCommands.register();
         PanelControls.register();
         WorldPanel.register();
+        EasterEggRenderer.register();
         HudElementRegistry.attachElementBefore(VanillaHudElements.CHAT, Identifier.of(ID, "panel"), PanelRenderer::render);
     }
 
