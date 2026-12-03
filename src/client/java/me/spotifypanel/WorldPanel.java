@@ -210,8 +210,13 @@ public final class WorldPanel {
     private static boolean lockedPositionSet;
     private static double lockedX, lockedY, lockedZ;
     private static double lockedFacingYaw;
+    private static double lockedPitch;
     private static boolean lockedFacingInitialized;
     private static long lastLockedFacingNs;
+    // The panel basis is updated with the close-range pitch and shared by rendering and hit-testing.
+    private static double panelUpX, panelUpY = 1.0, panelUpZ;
+    private static double panelNormalY;
+    private static double crosshairAimU = Double.NaN;
     private static volatile boolean crosshairOnPanel;
     private static double lastPanelWx, lastPanelWz, lastPanelNx, lastPanelNz;
     private static boolean wasLeftDown;
@@ -296,11 +301,23 @@ public final class WorldPanel {
             lockCapturePending = true;
             lockedPositionSet = false;
             lockedFacingInitialized = false;
+            lockedPitch = 0.0;
+            crosshairAimU = Double.NaN;
+            panelUpX = 0.0;
+            panelUpY = 1.0;
+            panelUpZ = 0.0;
+            panelNormalY = 0.0;
             SpotifyPanelMod.say("Режим управления панелью включён");
         } else {
             lockCapturePending = false;
             lockedPositionSet = false;
             lockedFacingInitialized = false;
+            lockedPitch = 0.0;
+            crosshairAimU = Double.NaN;
+            panelUpX = 0.0;
+            panelUpY = 1.0;
+            panelUpZ = 0.0;
+            panelNormalY = 0.0;
             crosshairOnPanel = false;
             dragMode = DRAG_NONE;
             lastDragSeekMs = -1;
@@ -434,26 +451,58 @@ public final class WorldPanel {
                 lockedPositionSet = true;
                 lockCapturePending = false;
                 lockedFacingYaw = smoothedBodyYaw;
+                lockedPitch = 0.0;
+                crosshairAimU = Double.NaN;
                 lockedFacingInitialized = true;
                 lastLockedFacingNs = now;
             }
 
-            // Keep the panel's center fixed in world coordinates. Rotate only around
-            // the vertical axis so its front continuously faces the player's position.
-            double toPlayerX = body.x - lockedX;
-            double toPlayerZ = body.z - lockedZ;
-            if (Math.hypot(toPlayerX, toPlayerZ) > 1.0e-4) {
+            // Keep the panel center fixed. Its front tracks the camera horizontally;
+            // inside close range it also pitches upward toward the player's eye position.
+            double toPlayerX = cameraPos.x - lockedX;
+            double toPlayerZ = cameraPos.z - lockedZ;
+            double horizontalDistance = Math.hypot(toPlayerX, toPlayerZ);
+            double facingDt = Math.min(0.1, Math.max(0.0,
+                    (now - lastLockedFacingNs) / 1_000_000_000.0));
+            if (horizontalDistance > 1.0e-4) {
                 double targetFacingYaw = Math.toDegrees(Math.atan2(toPlayerX, -toPlayerZ));
+
+                // When the crosshair is near a side edge at close range, bias the
+                // facing direction slightly toward the camera-to-edge line. This
+                // makes the outer controls easier to reach without visibly swiveling
+                // the whole panel away from the player.
+                if (Double.isFinite(crosshairAimU) && horizontalDistance < 1.5) {
+                    double currentYawRad = Math.toRadians(lockedFacingYaw);
+                    double edgeWx = -Math.cos(currentYawRad);
+                    double edgeWz = -Math.sin(currentYawRad);
+                    double aimedLocalX = (crosshairAimU - 0.5) * MODEL_WIDTH;
+                    double edgeToCameraX = cameraPos.x - (lockedX + edgeWx * aimedLocalX);
+                    double edgeToCameraZ = cameraPos.z - (lockedZ + edgeWz * aimedLocalX);
+                    double edgeFacingYaw = Math.toDegrees(Math.atan2(edgeToCameraX, -edgeToCameraZ));
+                    double edgeYawError = ((edgeFacingYaw - targetFacingYaw + 540.0) % 360.0) - 180.0;
+                    double edgeFactor = Math.max(0.0, Math.min(1.0, (1.5 - horizontalDistance) / 0.5));
+                    targetFacingYaw += Math.max(-8.0, Math.min(8.0, edgeYawError * 0.20 * edgeFactor));
+                }
+
                 if (!lockedFacingInitialized) {
                     lockedFacingYaw = targetFacingYaw;
                     lockedFacingInitialized = true;
                 } else {
-                    double facingDt = Math.min(0.1, Math.max(0.0,
-                            (now - lastLockedFacingNs) / 1_000_000_000.0));
                     double facingError = ((targetFacingYaw - lockedFacingYaw + 540.0) % 360.0) - 180.0;
                     lockedFacingYaw += facingError * (1.0 - Math.exp(-facingDt * 16.0));
                 }
             }
+
+            // Start the vertical tilt at about two blocks and reach full strength
+            // by roughly 1.2 blocks. The angle follows the camera height, with a
+            // conservative cap so the panel never folds sharply when very close.
+            double closeFactor = Math.max(0.0, Math.min(1.0, (2.0 - horizontalDistance) / 0.8));
+            double targetPitch = Math.atan2(cameraPos.y - lockedY, Math.max(0.25, horizontalDistance))
+                    * closeFactor;
+            targetPitch = Math.max(Math.toRadians(-24.0),
+                    Math.min(Math.toRadians(24.0), targetPitch));
+            lockedPitch += (targetPitch - lockedPitch) * (1.0 - Math.exp(-facingDt * 12.0));
+
             lastLockedFacingNs = now;
             panelYaw = lockedFacingYaw;
             cx = lockedX;
@@ -466,8 +515,16 @@ public final class WorldPanel {
         double rx = -Math.cos(bodyRad), rz = -Math.sin(bodyRad);
         double wx = rx;
         double wz = rz;
-        double nx = -fx;
-        double nz = -fz;
+        double pitchCos = Math.cos(interactionMode ? lockedPitch : 0.0);
+        double pitchSin = Math.sin(interactionMode ? lockedPitch : 0.0);
+        double nx = -fx * pitchCos;
+        double nz = -fz * pitchCos;
+        panelNormalY = pitchSin;
+        // up = normal x right: the entire panel plane pitches while keeping
+        // its width axis horizontal and orthogonal to the front normal.
+        panelUpX = panelNormalY * wz;
+        panelUpY = nz * wx - nx * wz;
+        panelUpZ = -panelNormalY * wx;
         lastPanelWx = wx;
         lastPanelWz = wz;
         lastPanelNx = nx;
@@ -2337,10 +2394,11 @@ public final class WorldPanel {
     private static Vec3d modelPoint(double localX, double localY, double localZ,
                                    double cx, double cy, double cz, double wx, double wz, double nx, double nz) {
         double depth = -localX * MODEL_DEPTH_SCALE;
+        double vertical = (localY - MODEL_CENTER_Y) * MODEL_Y_SCALE;
         return new Vec3d(
-                cx + nx * depth + wx * (localZ * MODEL_Z_SCALE),
-                cy + (localY - MODEL_CENTER_Y) * MODEL_Y_SCALE,
-                cz + nz * depth + wz * (localZ * MODEL_Z_SCALE));
+                cx + nx * depth + wx * (localZ * MODEL_Z_SCALE) + panelUpX * vertical,
+                cy + panelNormalY * depth + panelUpY * vertical,
+                cz + nz * depth + wz * (localZ * MODEL_Z_SCALE) + panelUpZ * vertical);
     }
 
     private static void drawMaterialQuad(VertexConsumer vc, Matrix4f matrix,
@@ -2412,6 +2470,7 @@ public final class WorldPanel {
         // When neither chat input nor panel interaction is active, preserve vanilla mouse control.
         if (!inputAvailable) {
             crosshairOnPanel = false;
+            crosshairAimU = Double.NaN;
             searchFocused = false;
             finishSeekDrag(SpotifyPanelMod.spotify);
             dragMode = DRAG_NONE;
@@ -2430,6 +2489,7 @@ public final class WorldPanel {
         Vec3d ray = mouseRay(mc, mx, my, sw, sh);
         if (ray == null) {
             crosshairOnPanel = false;
+            if (crosshairInput) crosshairAimU = Double.NaN;
             if (released) {
                 finishSeekDrag(SpotifyPanelMod.spotify);
                 dragMode = DRAG_NONE;
@@ -2446,6 +2506,7 @@ public final class WorldPanel {
         double[] uv = intersectUvUnbounded(cameraPos, ray, faceCenter, wx, wz, nx, nz, MODEL_WIDTH, MODEL_HEIGHT);
         if (uv == null) {
             crosshairOnPanel = false;
+            if (crosshairInput) crosshairAimU = Double.NaN;
             if (released) {
                 finishSeekDrag(SpotifyPanelMod.spotify);
                 dragMode = DRAG_NONE;
@@ -2457,6 +2518,7 @@ public final class WorldPanel {
         }
         boolean insidePanel = uv[0] >= 0.0 && uv[0] <= 1.0 && uv[1] >= 0.0 && uv[1] <= 1.0;
         crosshairOnPanel = crosshairInput && insidePanel;
+        crosshairAimU = crosshairInput && insidePanel ? uv[0] : Double.NaN;
         if (crosshairInput && !insidePanel && dragMode == DRAG_NONE) {
             wasLeftDown = down;
             return;
@@ -2663,7 +2725,7 @@ public final class WorldPanel {
     private static double[] intersectUvUnbounded(Vec3d origin, Vec3d direction, Vec3d planeCenter,
                                                  double wx, double wz, double nx, double nz,
                                                  double width, double height) {
-        Vec3d normal = new Vec3d(nx, 0, nz).normalize();
+        Vec3d normal = new Vec3d(nx, panelNormalY, nz).normalize();
         double denominator = direction.dotProduct(normal);
         if (Math.abs(denominator) < 1e-7) return null;
         double t = planeCenter.subtract(origin).dotProduct(normal) / denominator;
@@ -2671,7 +2733,7 @@ public final class WorldPanel {
         Vec3d hit = origin.add(direction.multiply(t));
         Vec3d delta = hit.subtract(planeCenter);
         double localX = delta.x * wx + delta.z * wz;
-        double localY = delta.y;
+        double localY = delta.x * panelUpX + delta.y * panelUpY + delta.z * panelUpZ;
         return new double[]{localX / width + 0.5, 0.5 - localY / height};
     }
 
