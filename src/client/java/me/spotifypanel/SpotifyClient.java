@@ -200,6 +200,11 @@ public final class SpotifyClient {
     private final AtomicLong lyricsRequestSequence = new AtomicLong();
     private volatile String lyricsRequestedUri = "";
     private volatile String lyricsRequestedIsrc = "";
+    private volatile Lyrics lyrics = Lyrics.empty();
+    private static final int MAX_CACHED_LYRICS_TRACKS = 200;
+    private static final long MAX_CACHED_LYRICS_BYTES = 8L * 1024L * 1024L;
+    private final BoundedLruCache<String, Lyrics> lyricsRamCache = new BoundedLruCache<>(
+            MAX_CACHED_LYRICS_TRACKS, MAX_CACHED_LYRICS_BYTES, SpotifyClient::estimateLyricsWeight);
 
     // Provider cooldowns are shared across track changes; honor Retry-After per service.
     private volatile long liriqoCooldownUntilMs;
