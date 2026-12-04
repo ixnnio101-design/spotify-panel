@@ -1478,6 +1478,140 @@ public final class SpotifyClient {
                 List.of(), result, "Better Lyrics / Kugou");
     }
 
+    private Lyrics fetchLyricsFromLiriQo(String uri, String title, String artist,
+                                         String album, long durationSeconds, String isrc,
+                                         boolean fullSearch) throws Exception {
+        String query = "title=" + encodeQuery(title)
+                + "&artist=" + encodeQuery(artist)
+                + "&duration=" + durationSeconds;
+        if (!album.isEmpty()) query += "&album=" + encodeQuery(album);
+        if (isrc != null && !isrc.isBlank()) query += "&isrc=" + encodeQuery(isrc);
+        query += fullSearch ? "&full=1" : "&fast=1";
+        URI endpoint = URI.create("https://api.liriqo-alfarrizi.my.id/v1/lyrics?" + query);
+        HttpRequest request = HttpRequest.newBuilder(endpoint)
+                .timeout(Duration.ofMillis(fullSearch
+                        ? LYRICS_PROVIDER_TIMEOUT_MS : LYRICS_FAST_PASS_TIMEOUT_MS))
+                .header("Accept", "application/json")
+                .header("User-Agent", "SpotifyPanelMod/1.0 (LiriQo lyrics integration)")
+                .GET().build();
+
+        HttpResponse<String> response = Net.http().send(request, HttpResponse.BodyHandlers.ofString());
+        if (response.statusCode() == 429 || response.statusCode() == 503) {
+            long retryDelayMs = Net.retryAfterDelayMillis(
+                    response.headers().firstValue("Retry-After").orElse(""), 5_000L, 300_000L);
+            liriqoCooldownUntilMs = Math.max(liriqoCooldownUntilMs,
+                    System.currentTimeMillis() + Math.max(1_000L, retryDelayMs));
+            return new Lyrics(uri, LyricsStatus.ERROR, false, List.of(), List.of(),
+                    "LiriQo временно ограничил запросы. Повтори позже");
+        }
+        if (response.statusCode() == 404) {
+            return new Lyrics(uri, LyricsStatus.NOT_FOUND, false, List.of(), List.of(),
+                    "Текст для этого трека не найден в LiriQo");
+        }
+        if (response.statusCode() == 403) {
+            return new Lyrics(uri, LyricsStatus.ERROR, false, List.of(), List.of(),
+                    "LiriQo отклонил запрос");
+        }
+        if (response.statusCode() != 200) {
+            return new Lyrics(uri, LyricsStatus.ERROR, false, List.of(), List.of(),
+                    "LiriQo: HTTP " + response.statusCode());
+        }
+
+        JsonElement rootElement = JsonParser.parseString(response.body());
+        if (!rootElement.isJsonObject()) {
+            return new Lyrics(uri, LyricsStatus.NOT_FOUND, false, List.of(), List.of(),
+                    "LiriQo вернул пустой ответ");
+        }
+        JsonObject root = rootElement.getAsJsonObject();
+        if (root.has("error") && !root.get("error").isJsonNull()) {
+            JsonElement error = root.get("error");
+            String message = error.isJsonObject()
+                    ? str(error.getAsJsonObject(), "message")
+                    : (error.isJsonPrimitive() ? error.getAsString() : "");
+            if (!message.isBlank()) {
+                return new Lyrics(uri, LyricsStatus.ERROR, false, List.of(), List.of(),
+                        "LiriQo: " + message);
+            }
+        }
+
+        JsonObject responseMetadata = root.has("metadata") && root.get("metadata").isJsonObject()
+                ? root.getAsJsonObject("metadata") : null;
+        JsonObject primary = root.has("primary") && root.get("primary").isJsonObject()
+                ? root.getAsJsonObject("primary") : null;
+        List<JsonObject> candidates = new ArrayList<>();
+        if (primary != null) candidates.add(primary);
+        // LiriQo returns provider candidates in ranked order. The selected primary can
+        // be plain-only while another provider in tracks[] has usable timestamps.
+        if (root.has("tracks") && root.get("tracks").isJsonArray()) {
+            for (JsonElement candidate : root.getAsJsonArray("tracks")) {
+                if (candidate != null && candidate.isJsonObject()) {
+                    JsonObject object = candidate.getAsJsonObject();
+                    if (object != primary) candidates.add(object);
+                }
+            }
+        }
+        if (candidates.isEmpty()) {
+            return new Lyrics(uri, LyricsStatus.NOT_FOUND, false, List.of(), List.of(),
+                    "Текст для этого трека не найден в LiriQo");
+        }
+
+        // LiriQo may return several candidates. Select only one with real timed[] rows;
+        // a plain-only primary candidate must never block a synced candidate or win.
+        JsonObject selected = null;
+        List<SpotifyClient.LyricLine> selectedTimed = List.of();
+        JsonObject instrumentalCandidate = null;
+        for (JsonObject candidate : candidates) {
+            JsonObject candidateMetadata = candidate.has("metadata") && candidate.get("metadata").isJsonObject()
+                    ? candidate.getAsJsonObject("metadata") : candidate;
+            String candidateTitle = SpotifyLyricsParser.firstNonBlank(
+                    SpotifyLyricsParser.metadataText(candidateMetadata, "title", "song", "track"),
+                    SpotifyLyricsParser.metadataText(responseMetadata, "title", "song", "track"));
+            String candidateArtist = SpotifyLyricsParser.firstNonBlank(
+                    SpotifyLyricsParser.metadataText(candidateMetadata, "artist", "artists", "artist_name"),
+                    SpotifyLyricsParser.metadataText(responseMetadata, "artist", "artists", "artist_name"));
+            long candidateDurationMs = SpotifyLyricsParser.metadataDurationMs(candidateMetadata);
+            if (candidateDurationMs <= 0L) candidateDurationMs = SpotifyLyricsParser.metadataDurationMs(responseMetadata);
+            String candidateIsrc = str(candidateMetadata, "isrc");
+            if (candidateIsrc.isBlank() && candidate == primary && responseMetadata != null) {
+                candidateIsrc = str(responseMetadata, "isrc");
+            }
+            boolean exactIsrc = !isrc.isBlank() && !candidateIsrc.isBlank()
+                    && isrc.equalsIgnoreCase(candidateIsrc);
+            if (!candidateIsrc.isBlank() && !isrc.isBlank() && !exactIsrc) {
+                LOG.debug("Rejected LiriQo candidate with a different ISRC for {} / {}", title, artist);
+                continue;
+            }
+
+            if (!exactIsrc && !SpotifyLyricsParser.matchesTrackMetadata(title, artist, durationSeconds * 1000L,
+                    candidateTitle, candidateArtist, candidateDurationMs)) {
+                LOG.debug("Rejected LiriQo candidate with mismatched metadata for {} / {}",
+                        title, artist);
+                continue;
+            }
+
+            List<SpotifyClient.LyricLine> timed = SpotifyLyricsParser.parseLiriQoTimedLines(candidate);
+            if (!timed.isEmpty()) {
+                selected = candidate;
+                selectedTimed = timed;
+                break;
+            }
+            if (instrumentalCandidate == null
+                    && (bool(candidate, "instrumental") || bool(candidate, "isInstrumental"))) {
+                instrumentalCandidate = candidate;
+            }
+        }
+        if (selected == null) {
+            if (instrumentalCandidate != null) {
+                return new Lyrics(uri, LyricsStatus.INSTRUMENTAL, true, List.of(), List.of(),
+                        "Инструментальная композиция");
+            }
+            return new Lyrics(uri, LyricsStatus.NOT_FOUND, false, List.of(), List.of(),
+                    "LiriQo не нашёл синхронизированный текст");
+        }
+
+        return new Lyrics(uri, LyricsStatus.FOUND, false, List.of(), selectedTimed, "LiriQo");
+    }
+
     private static String encodeQuery(String value) {
         return URLEncoder.encode(value == null ? "" : value, java.nio.charset.StandardCharsets.UTF_8);
     }
