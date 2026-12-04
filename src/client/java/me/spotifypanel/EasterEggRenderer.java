@@ -1,7 +1,8 @@
 package me.spotifypanel;
 
+import net.fabricmc.fabric.api.client.rendering.v1.world.WorldRenderContext;
+import net.fabricmc.fabric.api.client.rendering.v1.world.WorldRenderEvents;
 import net.minecraft.client.MinecraftClient;
-import net.minecraft.client.render.Camera;
 import net.minecraft.client.render.LightmapTextureManager;
 import net.minecraft.client.render.OverlayTexture;
 import net.minecraft.client.render.RenderLayers;
@@ -12,54 +13,71 @@ import net.minecraft.client.util.math.MatrixStack;
 import net.minecraft.util.Identifier;
 import net.minecraft.util.math.Vec3d;
 import net.minecraft.world.World;
-import net.fabricmc.fabric.api.client.rendering.v1.world.WorldRenderContext;
-import net.fabricmc.fabric.api.client.rendering.v1.world.WorldRenderEvents;
 import org.joml.Matrix4f;
+import org.w3c.dom.Node;
 
 import javax.imageio.ImageIO;
 import javax.imageio.ImageReader;
 import javax.imageio.stream.ImageInputStream;
+import java.awt.AlphaComposite;
+import java.awt.Graphics2D;
+import java.awt.Rectangle;
 import java.awt.image.BufferedImage;
 import java.io.InputStream;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.util.ArrayList;
 import java.util.Iterator;
-import java.util.List;
 import java.util.Locale;
 
-/**
- * Night-only E.T. easter egg for the Toy-Box track.
- *
- * The supplied short video is bundled as an animated GIF. Frames are decoded
- * once, while a single small dynamic texture is reused for the whole animation.
- */
+/** Night-only E.T. animation pinned to a fixed patch of the Overworld sky. */
 public final class EasterEggRenderer {
     private static final Identifier TEXTURE_ID =
             Identifier.of("spotify-panel", "dynamic/e_t_alien_easter_egg");
-    private static final Path GIF_PATH =
-            Path.of("config", "spotify-panel", "et_alien_easter_egg.gif");
+    private static final String GIF_RESOURCE =
+            "/assets/spotify-panel/easteregg/et_alien_easter_egg.gif";
 
-    private static final long FRAME_DURATION_NS = 33_333_333L; // 30 FPS
-    private static final long FADE_DURATION_NS = 900_000_000L;
-    private static final double PANEL_DISTANCE = 18.0;
-    private static final double PANEL_HEIGHT = 8.0;
-    private static final double PANEL_SIZE = 6.0;
+    // [start inclusive, lyric end]. The small fade-out tail is handled separately.
+    private static final long[][] CUE_WINDOWS = {
+            {26_420L, 40_990L},
+            {70_970L, 85_300L},
+            {129_320L, 143_790L},
+            {184_370L, 198_540L}
+    };
 
-    private static BufferedImage[] frames;
+    private static final long FADE_IN_MS = 180L;
+    private static final long FADE_OUT_MS = 160L;
+    private static final int TARGET_FPS = 30;
+    private static final double SKY_RADIUS = 192.0;
+    private static final double PATCH_WIDTH = Math.toRadians(52.0);
+    private static final double PATCH_HEIGHT = Math.toRadians(40.0);
+    private static final int PATCH_COLUMNS = 18;
+    private static final int PATCH_ROWS = 14;
+    private static final double SKY_ELEVATION = Math.toRadians(22.0);
+
+    // RGB565 is used to keep the decoded 197-frame animation's RAM footprint bounded.
+    private static volatile short[][] framePixels;
+    private static int frameWidth;
+    private static int frameHeight;
     private static boolean loadAttempted;
     private static NativeImageBackedTexture texture;
     private static int uploadedFrame = -1;
 
-    private static boolean wasTargetActive;
-    private static long animationStartNs;
-    private static long lastUpdateNs;
-    private static double fadeProgress;
+    private static long activeCueStart = -1L;
+    private static String capturedTrackUri = "";
+    private static boolean skyBasisCaptured;
+    private static Vec3d skyForward;
+    private static Vec3d skyRight;
+    private static Vec3d skyUp;
 
     private EasterEggRenderer() {}
 
     public static void register() {
         WorldRenderEvents.BEFORE_TRANSLUCENT.register(EasterEggRenderer::draw);
+
+        // Decode the embedded GIF away from the render thread. GPU texture creation
+        // and frame uploads still happen on the client render thread.
+        Thread preloader = new Thread(EasterEggRenderer::ensureGifLoaded,
+                "SpotifyPanel-EasterEgg-Preloader");
+        preloader.setDaemon(true);
+        preloader.start();
     }
 
     private static void draw(WorldRenderContext context) {
@@ -69,41 +87,63 @@ public final class EasterEggRenderer {
             return;
         }
 
-        long now = System.nanoTime();
-        SpotifyClient clientSpotify = SpotifyPanelMod.spotify;
-        SpotifyClient.Snapshot snapshot = clientSpotify == null ? null : clientSpotify.snapshot();
-        boolean night = isNight(client);
-        boolean targetActive = night && isTargetTrackPlaying(snapshot);
+        SpotifyClient spotify = SpotifyPanelMod.spotify;
+        SpotifyClient.Snapshot snapshot = spotify == null ? null : spotify.snapshot();
+        String trackUri = snapshot == null || snapshot.track() == null
+                ? "" : snapshot.track().uri();
+        if (trackUri != null && !trackUri.isBlank() && !trackUri.equals(capturedTrackUri)) {
+            capturedTrackUri = trackUri;
+            skyBasisCaptured = false;
+        }
 
-        if (targetActive && !wasTargetActive) {
-            // Restart the short animation whenever the matching track starts at night.
-            animationStartNs = now;
+        boolean targetTrack = isTargetTrackPlaying(snapshot);
+        long progressMs = snapshot == null ? 0L : snapshot.currentProgress();
+        long[] cue = targetTrack ? findCueWindow(progressMs) : null;
+        boolean active = isNight(client) && cue != null;
+        if (!active) {
+            activeCueStart = -1L;
+            return;
+        }
+
+        long cueStart = cue[0];
+        long cueEnd = cue[1];
+        if (!skyBasisCaptured) {
+            captureSkyBasis(client);
+            skyBasisCaptured = true;
+        }
+        if (activeCueStart != cueStart) {
+            activeCueStart = cueStart;
             uploadedFrame = -1;
         }
-        wasTargetActive = targetActive;
 
-        double dt = lastUpdateNs == 0L ? 0.0
-                : Math.max(0.0, Math.min(0.1, (now - lastUpdateNs) / 1_000_000_000.0));
-        lastUpdateNs = now;
-        double fadeStep = dt / (FADE_DURATION_NS / 1_000_000_000.0);
-        fadeProgress = targetActive
-                ? Math.min(1.0, fadeProgress + fadeStep)
-                : Math.max(0.0, fadeProgress - fadeStep);
+        double alphaProgress = Math.min(1.0,
+                Math.max(0.0, (progressMs - cueStart) / (double) FADE_IN_MS));
+        if (progressMs > cueEnd) {
+            alphaProgress = Math.max(0.0,
+                    Math.min(1.0, 1.0 - (progressMs - cueEnd) / (double) FADE_OUT_MS));
+        }
+        if (alphaProgress <= 0.0 || framePixels == null || !ensureTexture(client)) {
+            return;
+        }
 
-        if (fadeProgress <= 0.0) return;
-        if (!ensureGifLoaded(client)) return;
-        if (!ensureTexture(client)) return;
-
-        int frameIndex = (int) (((now - animationStartNs) / FRAME_DURATION_NS) % frames.length);
+        long elapsedMs = Math.max(0L, progressMs - cueStart);
+        int frameIndex = (int) ((elapsedMs * TARGET_FPS / 1_000L) % framePixels.length);
         if (frameIndex != uploadedFrame) {
             uploadFrame(frameIndex);
             uploadedFrame = frameIndex;
         }
 
-        // Smoothstep avoids a linear-looking start and stop.
-        double alphaProgress = fadeProgress * fadeProgress * (3.0 - 2.0 * fadeProgress);
         int alpha = (int) Math.round(255.0 * alphaProgress);
-        renderBillboard(context, client, alpha);
+        renderSkyPatch(context, alpha);
+    }
+
+    private static long[] findCueWindow(long progressMs) {
+        for (long[] cue : CUE_WINDOWS) {
+            if (progressMs >= cue[0] && progressMs < cue[1] + FADE_OUT_MS) {
+                return cue;
+            }
+        }
+        return null;
     }
 
     private static boolean isNight(MinecraftClient client) {
@@ -111,7 +151,6 @@ public final class EasterEggRenderer {
             return false;
         }
         long dayTime = Math.floorMod(client.world.getTimeOfDay(), 24_000L);
-        // Vanilla night runs from 13,000 through 22,999 ticks of the day.
         return dayTime >= 13_000L && dayTime < 23_000L;
     }
 
@@ -128,64 +167,162 @@ public final class EasterEggRenderer {
                 && artists.contains("toy-box");
     }
 
-    private static boolean ensureGifLoaded(MinecraftClient client) {
-        if (frames != null) return true;
+    /** Capture the compass direction once for this track; the patch no longer follows the camera. */
+    private static void captureSkyBasis(MinecraftClient client) {
+        double yaw = Math.toRadians(client.gameRenderer.getCamera().getYaw());
+        double sinYaw = Math.sin(yaw);
+        double cosYaw = Math.cos(yaw);
+        double sinElevation = Math.sin(SKY_ELEVATION);
+        double cosElevation = Math.cos(SKY_ELEVATION);
+
+        skyForward = new Vec3d(-sinYaw * cosElevation, sinElevation, cosYaw * cosElevation);
+        skyRight = new Vec3d(-cosYaw, 0.0, -sinYaw);
+        skyUp = new Vec3d(sinYaw * sinElevation, cosElevation, -cosYaw * sinElevation);
+    }
+
+    private static boolean ensureGifLoaded() {
+        if (framePixels != null) return true;
         if (loadAttempted) return false;
         loadAttempted = true;
 
-        try (InputStream stream = Files.newInputStream(GIF_PATH)) {
+        try (InputStream stream = EasterEggRenderer.class.getResourceAsStream(GIF_RESOURCE)) {
+            if (stream == null) {
+                throw new IllegalStateException("Missing embedded GIF resource: " + GIF_RESOURCE);
+            }
             try (ImageInputStream imageInput = ImageIO.createImageInputStream(stream)) {
-                if (imageInput == null) throw new IllegalStateException("Could not open GIF image stream");
+                if (imageInput == null) {
+                    throw new IllegalStateException("Could not open embedded GIF stream");
+                }
                 Iterator<ImageReader> readers = ImageIO.getImageReadersByFormatName("gif");
-                if (!readers.hasNext()) throw new IllegalStateException("No GIF ImageIO reader available");
+                if (!readers.hasNext()) {
+                    throw new IllegalStateException("No GIF ImageIO reader available");
+                }
 
                 ImageReader reader = readers.next();
                 try {
                     reader.setInput(imageInput, false, false);
+                    frameWidth = reader.getWidth(0);
+                    frameHeight = reader.getHeight(0);
                     int frameCount = Math.max(0, Math.min(240, reader.getNumImages(true)));
-                    if (frameCount == 0) throw new IllegalStateException("GIF contains no frames");
+                    if (frameCount < 2 || frameWidth < 720 || frameHeight < 720) {
+                        throw new IllegalStateException("Embedded animation must be at least 720x720 and animated");
+                    }
 
-                    int width = reader.getWidth(0);
-                    int height = reader.getHeight(0);
-                    List<BufferedImage> decoded = new ArrayList<>(frameCount);
-                    for (int i = 0; i < frameCount; i++) {
-                        BufferedImage frame = reader.read(i);
-                        if (frame == null) continue;
-                        BufferedImage fullFrame = new BufferedImage(width, height, BufferedImage.TYPE_INT_ARGB);
-                        java.awt.Graphics2D graphics = fullFrame.createGraphics();
+                    BufferedImage canvas = new BufferedImage(frameWidth, frameHeight,
+                            BufferedImage.TYPE_INT_ARGB);
+                    short[][] decoded = new short[frameCount][frameWidth * frameHeight];
+                    String previousDisposal = "none";
+                    Rectangle previousRect = new Rectangle(0, 0, frameWidth, frameHeight);
+                    BufferedImage restorePrevious = null;
+
+                    for (int frameIndex = 0; frameIndex < frameCount; frameIndex++) {
+                        if (frameIndex > 0) {
+                            if ("restoreToBackgroundColor".equals(previousDisposal)) {
+                                Graphics2D graphics = canvas.createGraphics();
+                                try {
+                                    graphics.setComposite(AlphaComposite.Clear);
+                                    graphics.fill(previousRect);
+                                } finally {
+                                    graphics.dispose();
+                                }
+                            } else if ("restoreToPrevious".equals(previousDisposal)
+                                    && restorePrevious != null) {
+                                canvas = copyImage(restorePrevious);
+                            }
+                        }
+
+                        Node metadata = reader.getImageMetadata(frameIndex)
+                                .getAsTree("javax_imageio_gif_image_1.0");
+                        Node descriptor = findChild(metadata, "ImageDescriptor");
+                        int left = intAttribute(descriptor, "imageLeftPosition", 0);
+                        int top = intAttribute(descriptor, "imageTopPosition", 0);
+                        int imageWidth = intAttribute(descriptor, "imageWidth", frameWidth);
+                        int imageHeight = intAttribute(descriptor, "imageHeight", frameHeight);
+                        Rectangle currentRect = new Rectangle(left, top, imageWidth, imageHeight);
+
+                        Node control = findChild(metadata, "GraphicControlExtension");
+                        String disposal = stringAttribute(control, "disposalMethod", "none");
+                        restorePrevious = "restoreToPrevious".equals(disposal)
+                                ? copyImage(canvas) : null;
+
+                        BufferedImage frame = reader.read(frameIndex);
+                        Graphics2D graphics = canvas.createGraphics();
                         try {
-                            graphics.drawImage(frame, 0, 0, width, height, null);
+                            graphics.setComposite(AlphaComposite.SrcOver);
+                            graphics.drawImage(frame, left, top, null);
                         } finally {
                             graphics.dispose();
                         }
-                        decoded.add(fullFrame);
+
+                        short[] pixels = decoded[frameIndex];
+                        int pixelIndex = 0;
+                        for (int y = 0; y < frameHeight; y++) {
+                            for (int x = 0; x < frameWidth; x++) {
+                                int argb = canvas.getRGB(x, y);
+                                int red = (argb >>> 19) & 0x1F;
+                                int green = (argb >>> 10) & 0x3F;
+                                int blue = (argb >>> 3) & 0x1F;
+                                pixels[pixelIndex++] = (short) ((red << 11) | (green << 5) | blue);
+                            }
+                        }
+
+                        previousDisposal = disposal;
+                        previousRect = currentRect;
                     }
-                    if (decoded.isEmpty()) throw new IllegalStateException("GIF frames could not be decoded");
-                    frames = decoded.toArray(BufferedImage[]::new);
+                    framePixels = decoded;
                 } finally {
                     reader.dispose();
                 }
             }
         } catch (Exception exception) {
-            System.err.println("[SpotifyPanel] Could not load E.T. easter egg GIF at "
-                    + GIF_PATH.toAbsolutePath() + ": " + exception.getMessage());
+            System.err.println("[SpotifyPanel] Could not load embedded E.T. easter egg GIF: "
+                    + exception.getMessage());
             return false;
         }
-
         return true;
+    }
+
+    private static Node findChild(Node parent, String name) {
+        if (parent == null) return null;
+        for (Node node = parent.getFirstChild(); node != null; node = node.getNextSibling()) {
+            if (name.equals(node.getNodeName())) return node;
+        }
+        return null;
+    }
+
+    private static String stringAttribute(Node node, String name, String fallback) {
+        if (node == null || node.getAttributes() == null) return fallback;
+        Node attribute = node.getAttributes().getNamedItem(name);
+        return attribute == null ? fallback : attribute.getNodeValue();
+    }
+
+    private static int intAttribute(Node node, String name, int fallback) {
+        try {
+            return Integer.parseInt(stringAttribute(node, name, Integer.toString(fallback)));
+        } catch (NumberFormatException exception) {
+            return fallback;
+        }
+    }
+
+    private static BufferedImage copyImage(BufferedImage source) {
+        BufferedImage copy = new BufferedImage(source.getWidth(), source.getHeight(),
+                BufferedImage.TYPE_INT_ARGB);
+        Graphics2D graphics = copy.createGraphics();
+        try {
+            graphics.setComposite(AlphaComposite.Src);
+            graphics.drawImage(source, 0, 0, null);
+        } finally {
+            graphics.dispose();
+        }
+        return copy;
     }
 
     private static boolean ensureTexture(MinecraftClient client) {
         if (texture != null) return true;
-        if (frames == null || frames.length == 0) return false;
+        if (framePixels == null || framePixels.length == 0) return false;
 
-        BufferedImage first = frames[0];
-        texture = new NativeImageBackedTexture(
-                "Spotify Panel E.T. easter egg",
-                first.getWidth(),
-                first.getHeight(),
-                false
-        );
+        texture = new NativeImageBackedTexture("Spotify Panel E.T. sky texture",
+                frameWidth, frameHeight, false);
         client.getTextureManager().registerTexture(TEXTURE_ID, texture);
         uploadFrame(0);
         uploadedFrame = 0;
@@ -193,63 +330,79 @@ public final class EasterEggRenderer {
     }
 
     private static void uploadFrame(int frameIndex) {
-        if (texture == null || frames == null || frames.length == 0) return;
+        if (texture == null || framePixels == null || frameIndex < 0
+                || frameIndex >= framePixels.length) {
+            return;
+        }
         NativeImage image = texture.getImage();
         if (image == null) return;
 
-        BufferedImage frame = frames[frameIndex];
-        int width = Math.min(image.getWidth(), frame.getWidth());
-        int height = Math.min(image.getHeight(), frame.getHeight());
-        for (int y = 0; y < height; y++) {
-            for (int x = 0; x < width; x++) {
-                image.setColorArgb(x, y, frame.getRGB(x, y));
+        short[] pixels = framePixels[frameIndex];
+        int index = 0;
+        for (int y = 0; y < frameHeight; y++) {
+            for (int x = 0; x < frameWidth; x++) {
+                int rgb565 = Short.toUnsignedInt(pixels[index++]);
+                int red5 = (rgb565 >>> 11) & 0x1F;
+                int green6 = (rgb565 >>> 5) & 0x3F;
+                int blue5 = rgb565 & 0x1F;
+                int red = (red5 * 255 + 15) / 31;
+                int green = (green6 * 255 + 31) / 63;
+                int blue = (blue5 * 255 + 15) / 31;
+                image.setColorArgb(x, y, 0xFF000000 | (red << 16) | (green << 8) | blue);
             }
         }
         texture.upload();
     }
 
-    private static void renderBillboard(WorldRenderContext context, MinecraftClient client, int alpha) {
-        Camera camera = client.gameRenderer.getCamera();
-        float yaw = (float) Math.toRadians(camera.getYaw());
-        double sinYaw = Math.sin(yaw);
-        double cosYaw = Math.cos(yaw);
-
-        // A vertical, camera-facing plane positioned ahead and above the player.
-        Vec3d forward = new Vec3d(-sinYaw, 0.0, cosYaw).normalize();
-        Vec3d right = new Vec3d(-cosYaw, 0.0, -sinYaw).normalize();
-        Vec3d cameraPos = context.worldState().cameraRenderState.pos;
-        Vec3d center = cameraPos.add(forward.multiply(PANEL_DISTANCE)).add(0.0, PANEL_HEIGHT, 0.0);
-
-        Vec3d halfWidth = right.multiply(PANEL_SIZE * 0.5);
-        Vec3d halfHeight = new Vec3d(0.0, PANEL_SIZE * 0.5, 0.0);
-        Vec3d bottomLeft = center.subtract(halfWidth).subtract(halfHeight);
-        Vec3d bottomRight = center.add(halfWidth).subtract(halfHeight);
-        Vec3d topRight = center.add(halfWidth).add(halfHeight);
-        Vec3d topLeft = center.subtract(halfWidth).add(halfHeight);
+    private static void renderSkyPatch(WorldRenderContext context, int alpha) {
+        if (skyForward == null || skyRight == null || skyUp == null) return;
 
         MatrixStack matrices = context.matrices();
         matrices.push();
-        matrices.translate(-cameraPos.x, -cameraPos.y, -cameraPos.z);
         Matrix4f matrix = matrices.peek().getPositionMatrix();
+        VertexConsumer vertices = context.consumers()
+                .getBuffer(RenderLayers.entityTranslucent(TEXTURE_ID));
 
-        VertexConsumer vertices = context.consumers().getBuffer(RenderLayers.entityTranslucent(TEXTURE_ID));
-        float normalX = (float) -forward.x;
-        float normalZ = (float) -forward.z;
+        for (int row = 0; row < PATCH_ROWS; row++) {
+            double v0 = row / (double) PATCH_ROWS;
+            double v1 = (row + 1) / (double) PATCH_ROWS;
+            for (int column = 0; column < PATCH_COLUMNS; column++) {
+                double u0 = column / (double) PATCH_COLUMNS;
+                double u1 = (column + 1) / (double) PATCH_COLUMNS;
 
-        vertex(vertices, matrix, bottomLeft, 0.0f, 1.0f, alpha, normalX, normalZ);
-        vertex(vertices, matrix, bottomRight, 1.0f, 1.0f, alpha, normalX, normalZ);
-        vertex(vertices, matrix, topRight, 1.0f, 0.0f, alpha, normalX, normalZ);
-        vertex(vertices, matrix, topLeft, 0.0f, 0.0f, alpha, normalX, normalZ);
+                vertex(vertices, matrix, skyPoint(u0, v0), (float) u0, (float) (1.0 - v0), alpha);
+                vertex(vertices, matrix, skyPoint(u1, v0), (float) u1, (float) (1.0 - v0), alpha);
+                vertex(vertices, matrix, skyPoint(u1, v1), (float) u1, (float) (1.0 - v1), alpha);
+                vertex(vertices, matrix, skyPoint(u0, v1), (float) u0, (float) (1.0 - v1), alpha);
+            }
+        }
         matrices.pop();
     }
 
-    private static void vertex(VertexConsumer vertices, Matrix4f matrix, Vec3d position,
-                               float u, float v, int alpha, float normalX, float normalZ) {
+    private static SkyVertex skyPoint(double u, double v) {
+        double longitude = (u - 0.5) * PATCH_WIDTH;
+        double latitude = (0.5 - v) * PATCH_HEIGHT;
+        double forward = Math.cos(longitude) * Math.cos(latitude);
+        double right = Math.sin(longitude) * Math.cos(latitude);
+        double up = Math.sin(latitude);
+
+        double x = skyForward.x * forward + skyRight.x * right + skyUp.x * up;
+        double y = skyForward.y * forward + skyRight.y * right + skyUp.y * up;
+        double z = skyForward.z * forward + skyRight.z * right + skyUp.z * up;
+        Vec3d position = new Vec3d(x * SKY_RADIUS, y * SKY_RADIUS, z * SKY_RADIUS);
+        return new SkyVertex(position, -x, -y, -z);
+    }
+
+    private static void vertex(VertexConsumer vertices, Matrix4f matrix, SkyVertex point,
+                               float u, float v, int alpha) {
+        Vec3d position = point.position();
         vertices.vertex(matrix, (float) position.x, (float) position.y, (float) position.z)
                 .color(255, 255, 255, alpha)
                 .texture(u, v)
                 .overlay(OverlayTexture.DEFAULT_UV)
                 .light(LightmapTextureManager.MAX_LIGHT_COORDINATE)
-                .normal(normalX, 0.0f, normalZ);
+                .normal((float) point.nx(), (float) point.ny(), (float) point.nz());
     }
+
+    private record SkyVertex(Vec3d position, double nx, double ny, double nz) {}
 }
