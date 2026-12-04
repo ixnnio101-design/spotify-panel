@@ -250,13 +250,7 @@ public final class SpotifyClient {
     private volatile String playlistsError = "";
     private volatile long nextPlaylistTry = 0;
     private volatile long retryAfterMs = 0;
-    // Shared Spotify API cooldown after HTTP 429; all background requests honor Retry-After.
-    private volatile long apiCooldownUntilMs = 0;
     private volatile int playlistFails = 0;
-
-    private synchronized void extendApiCooldown(long untilMs) {
-        apiCooldownUntilMs = Math.max(apiCooldownUntilMs, untilMs);
-    }
     private final java.util.concurrent.atomic.AtomicBoolean playlistsLoading = new java.util.concurrent.atomic.AtomicBoolean();
     private final AtomicBoolean coreLibraryLoading = new AtomicBoolean();
     private static final int MAX_CACHED_ITEM_RECORDS = 500;
@@ -269,10 +263,8 @@ public final class SpotifyClient {
     private final Map<String, String> itemErrors = new ConcurrentHashMap<>();
     private final Map<String, Long> itemsTime = new ConcurrentHashMap<>();
     private final Map<String, CompletableFuture<List<Item>>> itemLoads = new ConcurrentHashMap<>();
-    // Spotify does not push library-change events to third-party Web API clients.
-    // Revalidate library GETs with ETags/Cache-Control instead of downloading unchanged pages.
-    private record CachedGet(HttpResponse<String> response, String etag, long expiresAtMs) {}
-    private final Map<String, CachedGet> libraryHttpCache = new ConcurrentHashMap<>();
+    private final SpotifyApi api;
+    private final SpotifyLibraryApi libraryApi;
     private final Map<String, String> playlistSnapshotIds = new ConcurrentHashMap<>();
     private final Map<String, String> loadedPlaylistSnapshotIds = new ConcurrentHashMap<>();
     private volatile long lastCoreLibraryRefreshAtMs;
@@ -626,6 +618,8 @@ public final class SpotifyClient {
     public SpotifyClient(SpotifyAuth auth, CacheManager cacheManager) {
         this.auth = auth;
         this.cacheManager = cacheManager;
+        this.api = new SpotifyApi(auth, delayMs -> retryAfterMs = Math.max(retryAfterMs, delayMs));
+        this.libraryApi = new SpotifyLibraryApi(api, auth);
     }
 
     public void start() {
@@ -659,6 +653,7 @@ public final class SpotifyClient {
     /** Revalidate metadata when the user switches to another library section. */
     public void onLibrarySectionOpened(LibraryEntry entry) {
         visibleSelection = entry;
+        trimItemCache();
         if (!auth.isLoggedIn()) return;
         exec.execute(() -> refreshVisibleCoreLibrary(true));
     }
@@ -666,6 +661,7 @@ public final class SpotifyClient {
     /** Current selection is used to refresh its contents after a playlist snapshot changes. */
     public void setVisibleSelection(LibraryEntry entry) {
         visibleSelection = entry;
+        trimItemCache();
     }
 
     public Snapshot snapshot() {
@@ -713,7 +709,7 @@ public final class SpotifyClient {
         coverAttempts.clear();
         completedCoverUrls.clear();
         lyricsRamCache.clear();
-        libraryHttpCache.clear();
+        api.clearLibraryCache();
         synchronized (itemCacheLock) {
             itemErrors.clear();
             itemsTime.clear();
@@ -734,7 +730,7 @@ public final class SpotifyClient {
                 + MAX_CACHED_LYRICS_TRACKS + " треков ("
                 + String.format(java.util.Locale.ROOT, "%.2f МБ", lyricsMb) + " из 8 МБ); записи треков/списков: "
                 + cachedItemRecordCount() + " (LRU-лимит " + MAX_CACHED_ITEM_RECORDS
-                + "; избранное и сохранённые эпизоды закреплены)";
+                + "; избранное, открытый и загружаемые разделы закреплены)";
     }
 
     public List<Playlist> playlists() { return playlists; }
@@ -762,6 +758,42 @@ public final class SpotifyClient {
         return value == null ? List.of() : value;
     }
 
+    private boolean isPinnedItemCacheKey(String key) {
+        if (itemLoads.containsKey(key)) return true;
+        LibraryEntry selected = visibleSelection;
+        if (selected != null && key.equals(selected.key())) return true;
+        return "saved_tracks:liked".equals(key) || "saved_episodes:episodes".equals(key);
+    }
+
+    private void trimItemCacheLocked() {
+        while (cachedItemRecords > MAX_CACHED_ITEM_RECORDS && !itemCacheLru.isEmpty()) {
+            Iterator<String> iterator = itemCacheLru.keySet().iterator();
+            String oldestKey = null;
+            while (iterator.hasNext()) {
+                String candidate = iterator.next();
+                if (!isPinnedItemCacheKey(candidate)) {
+                    oldestKey = candidate;
+                    iterator.remove();
+                    break;
+                }
+            }
+            if (oldestKey == null) break;
+            List<Item> removed = items.remove(oldestKey);
+            if (removed != null) {
+                cachedItemRecords -= Math.max(1, removed.size());
+                itemsTime.remove(oldestKey);
+                itemErrors.remove(oldestKey);
+                loadedPlaylistSnapshotIds.remove(oldestKey);
+            }
+        }
+    }
+
+    private void trimItemCache() {
+        synchronized (itemCacheLock) {
+            trimItemCacheLocked();
+        }
+    }
+
     private void cacheItems(String key, List<Item> value) {
         cacheItems(key, value, false);
     }
@@ -780,29 +812,7 @@ public final class SpotifyClient {
             itemCacheLru.put(key, Boolean.TRUE);
             if (refreshTimestamp) itemsTime.put(key, System.currentTimeMillis());
 
-            while (cachedItemRecords > MAX_CACHED_ITEM_RECORDS && !itemCacheLru.isEmpty()) {
-                Iterator<String> iterator = itemCacheLru.keySet().iterator();
-                String oldestKey = null;
-                while (iterator.hasNext()) {
-                    String candidate = iterator.next();
-                    // Favorites and saved episodes are core library sections. Keep them
-                    // available even when their combined size is above the soft LRU cap.
-                    if (!"saved_tracks:liked".equals(candidate)
-                            && !"saved_episodes:episodes".equals(candidate)) {
-                        oldestKey = candidate;
-                        iterator.remove();
-                        break;
-                    }
-                }
-                if (oldestKey == null) break;
-                List<Item> removed = items.remove(oldestKey);
-                if (removed != null) {
-                    cachedItemRecords -= Math.max(1, removed.size());
-                    itemsTime.remove(oldestKey);
-                    itemErrors.remove(oldestKey);
-                    loadedPlaylistSnapshotIds.remove(oldestKey);
-                }
-            }
+            trimItemCacheLocked();
         }
     }
 
@@ -866,85 +876,7 @@ public final class SpotifyClient {
     // ------------------------------------------------------------- HTTP
 
     private HttpResponse<String> send(String method, String path, String jsonBody) throws Exception {
-        long remainingCooldown = apiCooldownUntilMs - System.currentTimeMillis();
-        if (remainingCooldown > 0) {
-            throw new IOException("Spotify временно ограничил запросы. Повтори через "
-                    + Math.max(1, (remainingCooldown + 999) / 1000) + " сек.");
-        }
-
-        String cacheKey = method.toUpperCase(java.util.Locale.ROOT) + " " + path;
-        boolean cacheableGet = "GET".equalsIgnoreCase(method) && isLibraryCacheablePath(path);
-        long now = System.currentTimeMillis();
-        CachedGet cached = cacheableGet ? libraryHttpCache.get(cacheKey) : null;
-        if (cached != null && now < cached.expiresAtMs()) {
-            return cached.response();
-        }
-
-        HttpRequest.Builder b = HttpRequest.newBuilder(URI.create("https://api.spotify.com/v1" + path))
-                .header("Authorization", "Bearer " + auth.accessToken())
-                .timeout(Duration.ofSeconds(10));
-        if (cacheableGet && cached != null && !cached.etag().isEmpty()) {
-            b.header("If-None-Match", cached.etag());
-        }
-        if (jsonBody == null) {
-            b.method(method, HttpRequest.BodyPublishers.noBody());
-        } else {
-            b.header("Content-Type", "application/json").method(method, HttpRequest.BodyPublishers.ofString(jsonBody));
-        }
-        HttpResponse<String> response = Net.http().send(b.build(), HttpResponse.BodyHandlers.ofString());
-        if (response.statusCode() == 429) {
-            long delayMs = Net.retryAfterDelayMillis(
-                    response.headers().firstValue("Retry-After").orElse(""), 5_000L, 5 * 60_000L);
-            extendApiCooldown(System.currentTimeMillis() + Math.max(1_000L, delayMs));
-        }
-
-        if (cacheableGet && response.statusCode() == 304 && cached != null) {
-            long expiresAt = cacheExpiry(response.headers(), System.currentTimeMillis());
-            if (isNoStore(response.headers())) {
-                libraryHttpCache.remove(cacheKey);
-            } else {
-                libraryHttpCache.put(cacheKey, new CachedGet(cached.response(), cached.etag(), expiresAt));
-            }
-            // Callers receive the original successful response/body transparently.
-            return cached.response();
-        }
-        if (cacheableGet && response.statusCode() == 200) {
-            String etag = response.headers().firstValue("ETag").orElse("");
-            long expiresAt = cacheExpiry(response.headers(), System.currentTimeMillis());
-            if (!isNoStore(response.headers()) && (!etag.isEmpty() || expiresAt > System.currentTimeMillis())) {
-                libraryHttpCache.put(cacheKey, new CachedGet(response, etag, expiresAt));
-            } else {
-                libraryHttpCache.remove(cacheKey);
-            }
-        }
-        return response;
-    }
-
-    private static boolean isLibraryCacheablePath(String path) {
-        return path.startsWith("/me/playlists") || path.startsWith("/me/albums")
-                || path.startsWith("/me/tracks") || path.startsWith("/playlists/")
-                || path.startsWith("/albums/");
-    }
-
-    private static boolean isNoStore(HttpHeaders headers) {
-        return headers.firstValue("Cache-Control").orElse("")
-                .toLowerCase(java.util.Locale.ROOT).contains("no-store");
-    }
-
-    /** Uses Spotify's Cache-Control max-age/Age headers when supplied. */
-    private static long cacheExpiry(HttpHeaders headers, long nowMs) {
-        String cacheControl = headers.firstValue("Cache-Control").orElse("");
-        java.util.regex.Matcher matcher = java.util.regex.Pattern
-                .compile("(?:s-maxage|max-age)\\s*=\\s*(\\d+)", java.util.regex.Pattern.CASE_INSENSITIVE)
-                .matcher(cacheControl);
-        if (!matcher.find()) return nowMs;
-        try {
-            long maxAgeSeconds = Long.parseLong(matcher.group(1));
-            long ageSeconds = Long.parseLong(headers.firstValue("Age").orElse("0"));
-            return nowMs + Math.max(0L, maxAgeSeconds - ageSeconds) * 1_000L;
-        } catch (NumberFormatException ignored) {
-            return nowMs;
-        }
+        return api.send(method, path, jsonBody);
     }
 
     private static String errText(Throwable e) {
@@ -975,11 +907,11 @@ public final class SpotifyClient {
             }
 
             long now = System.currentTimeMillis();
-            if (now < apiCooldownUntilMs) {
+            if (now < api.cooldownUntilMs()) {
                 // Keep the last known playback card visible during the cooldown.
                 // Only show an unavailable state when there is no active snapshot to preserve.
                 if (snapshot.status() != Status.ACTIVE) {
-                    snapshot = Snapshot.error("Spotify временно ограничил запросы. Повторная проверка позже.");
+                    snapshot = Snapshot.error(api.cooldownMessage());
                 }
                 return;
             }
@@ -1015,15 +947,18 @@ public final class SpotifyClient {
                 }
                 clearCurrentLyrics();
             } else if (sc == 429) {
+                String rateLimitMessage = SpotifyApi.isQuotaExceeded(r.body())
+                        ? "Квота Spotify API исчерпана (QUOTA_EXCEEDED)"
+                        : "Слишком много запросов (429)";
                 synchronized (playbackStateLock) {
                     if (playbackIntentAtStart != playbackIntentSequence.get()) return;
                     Snapshot current = snapshot;
                     if (current.status() == Status.ACTIVE) {
                         snapshot = new Snapshot(current.status(), current.playing(), current.track(),
                                 current.progressMs(), current.fetchedAtMs(), current.device(), current.volume(),
-                                current.shuffle(), current.repeat(), "Слишком много запросов (429)");
+                                current.shuffle(), current.repeat(), rateLimitMessage);
                     } else {
-                        snapshot = Snapshot.error("Слишком много запросов (429)");
+                        snapshot = Snapshot.error(rateLimitMessage);
                     }
                 }
             } else if (sc != 200) {
@@ -1409,13 +1344,13 @@ public final class SpotifyClient {
         if (!status.isBlank() && !"success".equalsIgnoreCase(status)) {
             return new Lyrics(uri, LyricsStatus.NOT_FOUND, false, List.of(), List.of(), "Lyrica не нашёл текст");
         }
-        if (!matchesTrackMetadata(title, artist, durationSeconds * 1000L, data)) {
+        if (!SpotifyLyricsParser.matchesTrackMetadata(title, artist, durationSeconds * 1000L, data)) {
             LOG.debug("Rejected Lyrica result because its title/artist metadata does not match: {} / {}",
-                    metadataText(data, "title", "song"), metadataText(data, "artist", "artists"));
+                    SpotifyLyricsParser.metadataText(data, "title", "song"), SpotifyLyricsParser.metadataText(data, "artist", "artists"));
             return new Lyrics(uri, LyricsStatus.NOT_FOUND, false, List.of(), List.of(),
                     "Lyrica вернул текст другого трека; совпадение отклонено");
         }
-        List<LyricLine> timed = parseLyricaTimedLines(data);
+        List<LyricLine> timed = SpotifyLyricsParser.parseLyricaTimedLines(data);
         if (timed.isEmpty()) {
             if (bool(data, "instrumental")) return new Lyrics(uri, LyricsStatus.INSTRUMENTAL,
                     true, List.of(), List.of(), "Инструментальная композиция");
@@ -1474,7 +1409,7 @@ public final class SpotifyClient {
         JsonObject root = parsed.getAsJsonObject();
         String ttml = str(root, "ttml");
         if (ttml.isBlank()) ttml = str(root, "lyrics");
-        List<LyricLine> timed = parseTtmlTimedLines(ttml);
+        List<LyricLine> timed = SpotifyLyricsParser.parseTtmlTimedLines(ttml);
         if (timed.isEmpty()) {
             return new Lyrics(uri, LyricsStatus.NOT_FOUND, false, List.of(), List.of(),
                     "Better Lyrics TTML не вернул синхронизированные строки");
@@ -1526,187 +1461,23 @@ public final class SpotifyClient {
         JsonObject root = parsed.getAsJsonObject();
         String lrc = str(root, "lyrics");
         if (lrc.isBlank()) lrc = str(root, "lrc");
-        String returnedTitle = extractLrcTag(lrc, "ti");
-        String returnedArtist = extractLrcTag(lrc, "ar");
-        if ((!returnedTitle.isBlank() && !sameTrackTitle(title, returnedTitle))
-                || (!returnedArtist.isBlank() && !sameTrackArtist(artist, returnedArtist))) {
+        String returnedTitle = SpotifyLyricsParser.extractLrcTag(lrc, "ti");
+        String returnedArtist = SpotifyLyricsParser.extractLrcTag(lrc, "ar");
+        if ((!returnedTitle.isBlank() && !SpotifyLyricsParser.sameTrackTitle(title, returnedTitle))
+                || (!returnedArtist.isBlank() && !SpotifyLyricsParser.sameTrackArtist(artist, returnedArtist))) {
             LOG.debug("Rejected Better Lyrics/Kugou result because its available LRC title/artist tags do not match");
             return new Lyrics(uri, LyricsStatus.NOT_FOUND, false, List.of(), List.of(),
                     "Better Lyrics вернул текст другого трека; совпадение отклонено");
         }
-        LrcResult result = parseLrc(lrc);
-        if (result.syncedLines().isEmpty()) {
+        List<LyricLine> result = SpotifyLyricsParser.parseLrc(lrc);
+        if (result.isEmpty()) {
             return new Lyrics(uri, LyricsStatus.NOT_FOUND, false, List.of(), List.of(),
                     "Better Lyrics не нашёл синхронизированный текст");
         }
         return new Lyrics(uri, LyricsStatus.FOUND, false,
-                List.of(), result.syncedLines(), "Better Lyrics / Kugou");
+                List.of(), result, "Better Lyrics / Kugou");
     }
 
-    private record LrcResult(List<LyricLine> syncedLines) {}
-
-    private static LrcResult parseLrc(String lrc) {
-        if (lrc == null || lrc.isBlank()) return new LrcResult(List.of());
-        Pattern timestamp = Pattern.compile("\\[(\\d{1,2}):(\\d{2})(?:[.:](\\d{1,3}))?\\]");
-        List<LyricLine> timed = new ArrayList<>();
-        for (String raw : lrc.replace("\r", "").split("\n")) {
-            Matcher matcher = timestamp.matcher(raw);
-            List<Long> times = new ArrayList<>();
-            int lastEnd = -1;
-            while (matcher.find()) {
-                try {
-                    long minutes = Long.parseLong(matcher.group(1));
-                    long seconds = Long.parseLong(matcher.group(2));
-                    String fraction = matcher.group(3);
-                    long fractionMs = 0;
-                    if (fraction != null) {
-                        fractionMs = Long.parseLong(fraction);
-                        if (fraction.length() == 1) fractionMs *= 100;
-                        else if (fraction.length() == 2) fractionMs *= 10;
-                    }
-                    times.add(minutes * 60_000L + seconds * 1_000L + fractionMs);
-                    lastEnd = matcher.end();
-                } catch (NumberFormatException ignored) {}
-            }
-            String text = (lastEnd >= 0 ? raw.substring(lastEnd) : raw).strip();
-            if (text.isEmpty() || text.startsWith("[ar:") || text.startsWith("[ti:")
-                    || text.startsWith("[al:") || text.startsWith("[by:")
-                    || text.startsWith("[offset:") || text.startsWith("[length:")) continue;
-            // Untimed lines are intentionally ignored.
-            for (long time : times) timed.add(new LyricLine(time, text));
-        }
-        timed.sort(java.util.Comparator.comparingLong(LyricLine::timeMs));
-        return new LrcResult(timed);
-    }
-
-    private static List<LyricLine> parseTtmlTimedLines(String ttml) {
-        if (ttml == null || ttml.isBlank()) return List.of();
-
-        try {
-            DocumentBuilderFactory factory = DocumentBuilderFactory.newInstance();
-            factory.setNamespaceAware(true);
-            factory.setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true);
-            factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
-            factory.setFeature("http://xml.org/sax/features/external-general-entities", false);
-            factory.setFeature("http://xml.org/sax/features/external-parameter-entities", false);
-            factory.setXIncludeAware(false);
-            factory.setExpandEntityReferences(false);
-            factory.setAttribute(XMLConstants.ACCESS_EXTERNAL_DTD, "");
-            factory.setAttribute(XMLConstants.ACCESS_EXTERNAL_SCHEMA, "");
-
-            var builder = factory.newDocumentBuilder();
-            builder.setEntityResolver((publicId, systemId) -> new InputSource(new StringReader("")));
-            var document = builder.parse(new InputSource(new StringReader(ttml)));
-            NodeList paragraphs = document.getElementsByTagNameNS("*", "p");
-            if (paragraphs.getLength() == 0) paragraphs = document.getElementsByTagName("p");
-
-            List<LyricLine> timed = new ArrayList<>();
-            for (int i = 0; i < paragraphs.getLength(); i++) {
-                if (!(paragraphs.item(i) instanceof Element paragraph)) continue;
-                String lineText = paragraph.getTextContent().replaceAll("\\s+", " ").trim();
-                if (lineText.isEmpty()) continue;
-
-                long startMs = parseTtmlTimestamp(paragraph.getAttribute("begin"));
-                if (startMs < 0L) {
-                    NodeList spans = paragraph.getElementsByTagNameNS("*", "span");
-                    for (int j = 0; j < spans.getLength(); j++) {
-                        if (spans.item(j) instanceof Element span) {
-                            startMs = parseTtmlTimestamp(span.getAttribute("begin"));
-                            if (startMs >= 0L) break;
-                        }
-                    }
-                }
-                if (startMs >= 0L) timed.add(new LyricLine(startMs, lineText));
-            }
-
-            if (timed.isEmpty() && paragraphs.getLength() == 0) {
-                NodeList spans = document.getElementsByTagNameNS("*", "span");
-                if (spans.getLength() == 0) spans = document.getElementsByTagName("span");
-                for (int i = 0; i < spans.getLength(); i++) {
-                    if (!(spans.item(i) instanceof Element span)) continue;
-                    String lineText = span.getTextContent().replaceAll("\\s+", " ").trim();
-                    long startMs = parseTtmlTimestamp(span.getAttribute("begin"));
-                    if (!lineText.isEmpty() && startMs >= 0L) {
-                        timed.add(new LyricLine(startMs, lineText));
-                    }
-                }
-            }
-
-            timed.sort(java.util.Comparator.comparingLong(LyricLine::timeMs));
-            return timed;
-        } catch (Exception malformedTtml) {
-            LOG.debug("Could not parse Better Lyrics TTML response", malformedTtml);
-            return List.of();
-        }
-    }
-
-    private static long parseTtmlTimestamp(String value) {
-        if (value == null || value.isBlank()) return -1L;
-        String timestamp = value.trim();
-
-        Matcher clock = Pattern.compile("^(?:(\\d+):)?(\\d{2}):(\\d{2})(?:\\.(\\d+))?$")
-                .matcher(timestamp);
-        try {
-            if (clock.matches()) {
-                long hours = clock.group(1) == null ? 0L : Long.parseLong(clock.group(1));
-                long minutes = Long.parseLong(clock.group(2));
-                long seconds = Long.parseLong(clock.group(3));
-                String fraction = clock.group(4);
-                long fractionMs = 0L;
-                if (fraction != null) {
-                    fractionMs = Long.parseLong((fraction + "000").substring(0, 3));
-                }
-                return ((hours * 60L + minutes) * 60L + seconds) * 1_000L + fractionMs;
-            }
-
-            Matcher offset = Pattern.compile("^([0-9]+(?:\\.[0-9]+)?)(ms|s|m|h)$",
-                    Pattern.CASE_INSENSITIVE).matcher(timestamp);
-            if (offset.matches()) {
-                double amount = Double.parseDouble(offset.group(1));
-                double multiplier = switch (offset.group(2).toLowerCase(java.util.Locale.ROOT)) {
-                    case "ms" -> 1.0d;
-                    case "s" -> 1_000.0d;
-                    case "m" -> 60_000.0d;
-                    case "h" -> 3_600_000.0d;
-                    default -> 1.0d;
-                };
-                double result = amount * multiplier;
-                return Double.isFinite(result) && result >= 0.0d ? Math.round(result) : -1L;
-            }
-        } catch (NumberFormatException ignored) {
-            return -1L;
-        }
-        return -1L;
-    }
-
-    private static List<LyricLine> parseLyricaTimedLines(JsonObject data) {
-        List<LyricLine> lines = new ArrayList<>();
-        JsonElement array = data.get("timed_lyrics");
-        if (array == null || !array.isJsonArray()) return lines;
-        for (JsonElement element : array.getAsJsonArray()) {
-            if (!element.isJsonObject()) continue;
-            JsonObject line = element.getAsJsonObject();
-            String text = str(line, "text").strip();
-            if (text.isEmpty()) continue;
-            long start = firstLong(line, "start_time", "startTimeMs", "start");
-            if (start < 0) continue;
-            lines.add(new LyricLine(start, text));
-        }
-        lines.sort(java.util.Comparator.comparingLong(LyricLine::timeMs));
-        return lines;
-    }
-
-    private static long firstLong(JsonObject object, String... keys) {
-        for (String key : keys) {
-            JsonElement value = object.get(key);
-            if (value == null || value.isJsonNull()) continue;
-            try { return Math.max(0L, Math.round(value.getAsDouble())); }
-            catch (RuntimeException ignored) {}
-        }
-        return -1L;
-    }
-
-    /** Fetch and normalize LiriQo's multi-provider response. */
     private Lyrics fetchLyricsFromLiriQo(String uri, String title, String artist,
                                          String album, long durationSeconds, String isrc,
                                          boolean fullSearch) throws Exception {
@@ -1787,19 +1558,19 @@ public final class SpotifyClient {
         // LiriQo may return several candidates. Select only one with real timed[] rows;
         // a plain-only primary candidate must never block a synced candidate or win.
         JsonObject selected = null;
-        List<LyricLine> selectedTimed = List.of();
+        List<SpotifyClient.LyricLine> selectedTimed = List.of();
         JsonObject instrumentalCandidate = null;
         for (JsonObject candidate : candidates) {
             JsonObject candidateMetadata = candidate.has("metadata") && candidate.get("metadata").isJsonObject()
                     ? candidate.getAsJsonObject("metadata") : candidate;
-            String candidateTitle = firstNonBlank(
-                    metadataText(candidateMetadata, "title", "song", "track"),
-                    metadataText(responseMetadata, "title", "song", "track"));
-            String candidateArtist = firstNonBlank(
-                    metadataText(candidateMetadata, "artist", "artists", "artist_name"),
-                    metadataText(responseMetadata, "artist", "artists", "artist_name"));
-            long candidateDurationMs = metadataDurationMs(candidateMetadata);
-            if (candidateDurationMs <= 0L) candidateDurationMs = metadataDurationMs(responseMetadata);
+            String candidateTitle = SpotifyLyricsParser.firstNonBlank(
+                    SpotifyLyricsParser.metadataText(candidateMetadata, "title", "song", "track"),
+                    SpotifyLyricsParser.metadataText(responseMetadata, "title", "song", "track"));
+            String candidateArtist = SpotifyLyricsParser.firstNonBlank(
+                    SpotifyLyricsParser.metadataText(candidateMetadata, "artist", "artists", "artist_name"),
+                    SpotifyLyricsParser.metadataText(responseMetadata, "artist", "artists", "artist_name"));
+            long candidateDurationMs = SpotifyLyricsParser.metadataDurationMs(candidateMetadata);
+            if (candidateDurationMs <= 0L) candidateDurationMs = SpotifyLyricsParser.metadataDurationMs(responseMetadata);
             String candidateIsrc = str(candidateMetadata, "isrc");
             if (candidateIsrc.isBlank() && candidate == primary && responseMetadata != null) {
                 candidateIsrc = str(responseMetadata, "isrc");
@@ -1811,14 +1582,14 @@ public final class SpotifyClient {
                 continue;
             }
 
-            if (!exactIsrc && !matchesTrackMetadata(title, artist, durationSeconds * 1000L,
+            if (!exactIsrc && !SpotifyLyricsParser.matchesTrackMetadata(title, artist, durationSeconds * 1000L,
                     candidateTitle, candidateArtist, candidateDurationMs)) {
                 LOG.debug("Rejected LiriQo candidate with mismatched metadata for {} / {}",
                         title, artist);
                 continue;
             }
 
-            List<LyricLine> timed = parseLiriQoTimedLines(candidate);
+            List<SpotifyClient.LyricLine> timed = SpotifyLyricsParser.parseLiriQoTimedLines(candidate);
             if (!timed.isEmpty()) {
                 selected = candidate;
                 selectedTimed = timed;
@@ -1839,220 +1610,6 @@ public final class SpotifyClient {
         }
 
         return new Lyrics(uri, LyricsStatus.FOUND, false, List.of(), selectedTimed, "LiriQo");
-    }
-
-    private static List<LyricLine> parseLiriQoTimedLines(JsonObject candidate) {
-        List<LyricLine> lines = new ArrayList<>();
-        if (candidate == null || !candidate.has("timed") || !candidate.get("timed").isJsonArray()) {
-            return lines;
-        }
-        for (JsonElement lineElement : candidate.getAsJsonArray("timed")) {
-            if (lineElement == null || !lineElement.isJsonObject()) continue;
-            JsonObject line = lineElement.getAsJsonObject();
-            if (bool(line, "isInstrumental")) continue;
-            String text = str(line, "text").strip();
-            if (text.isEmpty() || !line.has("start") || line.get("start").isJsonNull()) continue;
-            try {
-                // LiriQo normalized timed[].start values are absolute milliseconds.
-                long startMs = Math.max(0L, Math.round(line.get("start").getAsDouble()));
-                lines.add(new LyricLine(startMs, text));
-            } catch (RuntimeException malformedTime) {
-                // Ignore malformed individual lines without discarding valid neighbors.
-            }
-        }
-        lines.sort(java.util.Comparator.comparingLong(LyricLine::timeMs));
-        return lines;
-    }
-
-
-    private static boolean matchesTrackMetadata(String expectedTitle, String expectedArtist,
-                                                 long expectedDurationMs, JsonObject metadata) {
-        if (metadata == null) return false;
-        return matchesTrackMetadata(expectedTitle, expectedArtist, expectedDurationMs,
-                metadataText(metadata, "title", "song", "track"),
-                metadataText(metadata, "artist", "artists", "artist_name"),
-                metadataDurationMs(metadata));
-    }
-
-    private static boolean matchesTrackMetadata(String expectedTitle, String expectedArtist,
-                                                 long expectedDurationMs, String returnedTitle,
-                                                 String returnedArtist, long returnedDurationMs) {
-        if (expectedTitle == null || expectedTitle.isBlank()
-                || expectedArtist == null || expectedArtist.isBlank()
-                || returnedTitle == null || returnedTitle.isBlank()
-                || returnedArtist == null || returnedArtist.isBlank()) {
-            return false;
-        }
-        if (!sameTrackTitle(expectedTitle, returnedTitle)
-                || !sameTrackArtist(expectedArtist, returnedArtist)) {
-            return false;
-        }
-        if (expectedDurationMs > 0L && returnedDurationMs > 0L) {
-            long toleranceMs = Math.max(5_000L, Math.round(expectedDurationMs * 0.04d));
-            if (Math.abs(expectedDurationMs - returnedDurationMs) > toleranceMs) return false;
-        }
-        return true;
-    }
-
-    private static String metadataText(JsonObject object, String... keys) {
-        if (object == null) return "";
-        for (String key : keys) {
-            JsonElement value = object.get(key);
-            if (value == null || value.isJsonNull()) continue;
-            if (value.isJsonPrimitive()) {
-                String text = value.getAsString().trim();
-                if (!text.isEmpty()) return text;
-            } else if (value.isJsonArray()) {
-                List<String> names = new ArrayList<>();
-                for (JsonElement element : value.getAsJsonArray()) {
-                    if (element == null || element.isJsonNull()) continue;
-                    String name = "";
-                    if (element.isJsonPrimitive()) name = element.getAsString().trim();
-                    else if (element.isJsonObject()) {
-                        name = metadataText(element.getAsJsonObject(), "name", "artist", "title");
-                    }
-                    if (!name.isBlank()) names.add(name);
-                }
-                if (!names.isEmpty()) return String.join(", ", names);
-            } else if (value.isJsonObject()) {
-                String nested = metadataText(value.getAsJsonObject(), "name", "artist", "title");
-                if (!nested.isBlank()) return nested;
-            }
-        }
-        return "";
-    }
-
-    private static long metadataDurationMs(JsonObject object) {
-        if (object == null) return 0L;
-        for (String key : new String[]{"duration_ms", "durationMs", "duration"}) {
-            JsonElement value = object.get(key);
-            if (value == null || value.isJsonNull() || !value.isJsonPrimitive()) continue;
-            try {
-                String raw = value.getAsString().trim();
-                if (raw.isEmpty()) continue;
-                if (raw.contains(":")) {
-                    String[] parts = raw.split(":");
-                    long seconds = 0L;
-                    for (String part : parts) seconds = seconds * 60L + Long.parseLong(part);
-                    return seconds * 1000L;
-                }
-                double number = Double.parseDouble(raw);
-                if (!Double.isFinite(number) || number <= 0d) continue;
-                boolean explicitlyMs = key.endsWith("_ms") || key.endsWith("Ms");
-                return Math.round(explicitlyMs || number > 10_000d ? number : number * 1000d);
-            } catch (RuntimeException ignored) {
-                // Try another documented duration field.
-            }
-        }
-        return 0L;
-    }
-
-    private static String firstNonBlank(String first, String second) {
-        return first != null && !first.isBlank() ? first : (second == null ? "" : second);
-    }
-
-    private static String extractLrcTag(String lrc, String tag) {
-        if (lrc == null || lrc.isBlank()) return "";
-        Matcher matcher = Pattern.compile("(?i)\\[" + Pattern.quote(tag) + ":([^\\]]*)\\]").matcher(lrc);
-        return matcher.find() ? matcher.group(1).trim() : "";
-    }
-
-    private static boolean sameTrackTitle(String expected, String actual) {
-        Set<String> expectedForms = comparisonForms(expected);
-        Set<String> actualForms = comparisonForms(actual);
-        for (String left : expectedForms) {
-            for (String right : actualForms) {
-                if (left.equals(right)) return true;
-                // Do not accept extra title tokens such as "remix", "live" or "slowed".
-                if (left.indexOf(' ') >= 0 && right.indexOf(' ') >= 0
-                        && tokenDiceSimilarity(left, right) >= 0.82d) return true;
-            }
-        }
-        return false;
-    }
-
-    private static boolean sameTrackArtist(String expected, String actual) {
-        String[] expectedParts = expected.split("[,&;/]+");
-        String[] actualParts = actual.split("[,&;/]+");
-        for (String expectedPart : expectedParts) {
-            Set<String> expectedForms = comparisonForms(expectedPart);
-            for (String actualPart : actualParts) {
-                Set<String> actualForms = comparisonForms(actualPart);
-                for (String left : expectedForms) {
-                    for (String right : actualForms) {
-                        if (left.equals(right)) return true;
-                        if (editSimilarity(left, right) >= 0.88d) return true;
-                    }
-                }
-            }
-        }
-        return false;
-    }
-
-    private static Set<String> comparisonForms(String value) {
-        Set<String> forms = new HashSet<>();
-        if (value == null || value.isBlank()) return forms;
-        String normalized = Normalizer.normalize(value.toLowerCase(java.util.Locale.ROOT),
-                Normalizer.Form.NFKD).replaceAll("\\p{M}+", "");
-        normalized = normalized.replaceAll("\\b(?:feat(?:uring)?|ft)\\.?\\s+.*$", " ");
-        normalized = normalized.replaceAll("[^\\p{L}\\p{N}]+", " ")
-                .trim().replaceAll("\\s+", " ");
-        if (!normalized.isEmpty()) {
-            forms.add(normalized);
-            String transliterated = transliterateCyrillic(normalized);
-            if (!transliterated.equals(normalized)) forms.add(transliterated);
-        }
-        return forms;
-    }
-
-    private static String transliterateCyrillic(String value) {
-        StringBuilder result = new StringBuilder(value.length() + 8);
-        for (int i = 0; i < value.length(); i++) {
-            char c = value.charAt(i);
-            result.append(switch (c) {
-                case 'а' -> "a"; case 'б' -> "b"; case 'в' -> "v"; case 'г' -> "g";
-                case 'д' -> "d"; case 'е', 'э' -> "e"; case 'ё' -> "yo"; case 'ж' -> "zh";
-                case 'з' -> "z"; case 'и', 'й' -> "i"; case 'к' -> "k"; case 'л' -> "l";
-                case 'м' -> "m"; case 'н' -> "n"; case 'о' -> "o"; case 'п' -> "p";
-                case 'р' -> "r"; case 'с' -> "s"; case 'т' -> "t"; case 'у' -> "u";
-                case 'ф' -> "f"; case 'х' -> "kh"; case 'ц' -> "ts"; case 'ч' -> "ch";
-                case 'ш' -> "sh"; case 'щ' -> "shch"; case 'ъ', 'ь' -> "";
-                case 'ы' -> "y"; case 'ю' -> "yu"; case 'я' -> "ya";
-                case 'і' -> "i"; case 'ї' -> "yi"; case 'є' -> "ye"; case 'ґ' -> "g";
-                default -> String.valueOf(c);
-            });
-        }
-        return result.toString();
-    }
-
-    private static double tokenDiceSimilarity(String first, String second) {
-        Set<String> a = new HashSet<>(List.of(first.split(" ")));
-        Set<String> b = new HashSet<>(List.of(second.split(" ")));
-        if (a.isEmpty() || b.isEmpty()) return 0d;
-        int common = 0;
-        for (String token : a) if (b.contains(token)) common++;
-        return (2d * common) / (a.size() + b.size());
-    }
-
-    private static double editSimilarity(String first, String second) {
-        if (first.equals(second)) return 1d;
-        int max = Math.max(first.length(), second.length());
-        if (max == 0) return 1d;
-        int[] previous = new int[second.length() + 1];
-        int[] current = new int[second.length() + 1];
-        for (int j = 0; j <= second.length(); j++) previous[j] = j;
-        for (int i = 1; i <= first.length(); i++) {
-            current[0] = i;
-            for (int j = 1; j <= second.length(); j++) {
-                int cost = first.charAt(i - 1) == second.charAt(j - 1) ? 0 : 1;
-                current[j] = Math.min(Math.min(current[j - 1] + 1, previous[j] + 1),
-                        previous[j - 1] + cost);
-            }
-            int[] swap = previous;
-            previous = current;
-            current = swap;
-        }
-        return 1d - ((double) previous[second.length()] / max);
     }
 
     private static String encodeQuery(String value) {
@@ -2117,7 +1674,7 @@ public final class SpotifyClient {
     /** Перезагрузить все разделы медиатеки после авторизации или изменения списка. */
     public void reloadPlaylists() {
         // Re-authentication or explicit library commands should observe the latest server state.
-        libraryHttpCache.clear();
+        api.clearLibraryCache();
         playlistSnapshotIds.clear();
         loadedPlaylistSnapshotIds.clear();
         itemsTime.keySet().removeIf(key -> key.startsWith("playlist:"));
@@ -2149,64 +1706,7 @@ public final class SpotifyClient {
     }
 
     private static String apiMessage(String body) {
-        try {
-            JsonObject o = JsonParser.parseString(body).getAsJsonObject();
-            if (o.has("error") && o.get("error").isJsonObject()) return str(o.getAsJsonObject("error"), "message");
-            if (o.has("error_description")) return str(o, "error_description");
-        } catch (Exception ignored) {}
-        return "";
-    }
-
-    private record PageData(List<JsonObject> objects, int total) {}
-
-    /** Offset pagination used by Spotify's saved albums/tracks/shows/episodes/audiobooks endpoints. */
-    private PageData fetchOffsetPages(String endpoint) throws Exception {
-        List<JsonObject> out = new ArrayList<>();
-        int offset = 0;
-        int total = 0;
-        boolean first = true;
-        while (offset < 1000) {
-            String separator = endpoint.contains("?") ? "&" : "?";
-            HttpResponse<String> r = send("GET", endpoint + separator + "limit=50&offset=" + offset, null);
-            if (r.statusCode() != 200) {
-                if (r.statusCode() == 429) {
-                    long delay = Net.retryAfterDelayMillis(
-                            r.headers().firstValue("Retry-After").orElse(""), 5_000L, 5 * 60_000L);
-                    retryAfterMs = Math.max(retryAfterMs, delay);
-                }
-                if (r.statusCode() == 401) auth.invalidate();
-                throw new IOException("HTTP " + r.statusCode() + (apiMessage(r.body()).isEmpty() ? "" : ": " + apiMessage(r.body())));
-            }
-            JsonObject page = JsonParser.parseString(r.body()).getAsJsonObject();
-            if (first) { total = (int) lng(page, "total"); first = false; }
-            JsonArray arr = page.has("items") && page.get("items").isJsonArray() ? page.getAsJsonArray("items") : new JsonArray();
-            int got = 0;
-            for (JsonElement el : arr) {
-                got++;
-                if (el.isJsonObject()) out.add(el.getAsJsonObject());
-            }
-            boolean hasNext = page.has("next") && !page.get("next").isJsonNull();
-            if (!hasNext || got == 0) break;
-            offset += got;
-        }
-        return new PageData(out, total);
-    }
-
-    /** Fetch only the newest 50 saved tracks for lightweight near-live synchronization. */
-    private PageData fetchFirstPage(String endpoint) throws Exception {
-        String separator = endpoint.contains("?") ? "&" : "?";
-        HttpResponse<String> response = send("GET", endpoint + separator + "limit=50&offset=0", null);
-        if (response.statusCode() != 200) {
-            if (response.statusCode() == 401) auth.invalidate();
-            throw new IOException("HTTP " + response.statusCode()
-                    + (apiMessage(response.body()).isEmpty() ? "" : ": " + apiMessage(response.body())));
-        }
-        JsonObject page = JsonParser.parseString(response.body()).getAsJsonObject();
-        List<JsonObject> objects = new ArrayList<>();
-        JsonArray array = page.has("items") && page.get("items").isJsonArray()
-                ? page.getAsJsonArray("items") : new JsonArray();
-        for (JsonElement element : array) if (element.isJsonObject()) objects.add(element.getAsJsonObject());
-        return new PageData(objects, (int) lng(page, "total"));
+        return SpotifyApi.apiMessage(body);
     }
 
     private void refreshVisibleCoreLibrary() {
@@ -2216,7 +1716,7 @@ public final class SpotifyClient {
     private void refreshVisibleCoreLibrary(boolean immediate) {
         long refreshStartedAt = System.currentTimeMillis();
         if (!auth.isLoggedIn() || SpotifyPanelMod.config == null || !SpotifyPanelMod.config.visible
-                || visibleSelection == null || playlistsLoading.get() || refreshStartedAt < apiCooldownUntilMs
+                || visibleSelection == null || playlistsLoading.get() || refreshStartedAt < api.cooldownUntilMs()
                 || (immediate && refreshStartedAt - lastCoreLibraryRefreshAtMs < 5_000L)
                 || (!immediate && refreshStartedAt - lastCoreLibraryRefreshAtMs < CORE_LIBRARY_REFRESH_INTERVAL_MS)
                 || !coreLibraryLoading.compareAndSet(false, true)) return;
@@ -2224,9 +1724,9 @@ public final class SpotifyClient {
             // A full first-time load is already in progress; let it populate all categories.
             if (library.isEmpty()) return;
 
-            PageData playlistPage = fetchOffsetPages("/me/playlists");
-            PageData albumPage = fetchOffsetPages("/me/albums");
-            PageData likedPage = fetchFirstPage("/me/tracks");
+            SpotifyLibraryApi.PageData playlistPage = libraryApi.fetchOffsetPages("/me/playlists");
+            SpotifyLibraryApi.PageData albumPage = libraryApi.fetchOffsetPages("/me/albums");
+            SpotifyLibraryApi.PageData likedPage = libraryApi.fetchFirstPage("/me/tracks");
 
             List<LibraryEntry> freshPlaylists = new ArrayList<>();
             List<Playlist> freshPlaylistOnly = new ArrayList<>();
@@ -2324,8 +1824,7 @@ public final class SpotifyClient {
         String previous = playlistSnapshotIds.put(playlistId, snapshotId);
         if (previous == null || !previous.equals(snapshotId)) {
             itemsTime.remove("playlist:" + playlistId);
-            String itemPathPrefix = "GET /playlists/" + playlistId + "/items";
-            libraryHttpCache.keySet().removeIf(cacheKey -> cacheKey.startsWith(itemPathPrefix));
+            api.invalidatePlaylistItems(playlistId);
         }
     }
 
@@ -2354,37 +1853,6 @@ public final class SpotifyClient {
                 cancelLikedAdvanceTaskLocked(); // the next poll reschedules against the new list
             }
         }
-    }
-
-    private PageData fetchFollowedArtists() throws Exception {
-        List<JsonObject> out = new ArrayList<>();
-        String after = "";
-        int total = 0;
-        boolean first = true;
-        while (out.size() < 1000) {
-            String path = "/me/following?type=artist&limit=50" + (after.isEmpty() ? "" : "&after=" + after);
-            HttpResponse<String> r = send("GET", path, null);
-            if (r.statusCode() != 200) {
-                if (r.statusCode() == 429) {
-                    long delay = Net.retryAfterDelayMillis(
-                            r.headers().firstValue("Retry-After").orElse(""), 5_000L, 5 * 60_000L);
-                    retryAfterMs = Math.max(retryAfterMs, delay);
-                }
-                if (r.statusCode() == 401) auth.invalidate();
-                throw new IOException("HTTP " + r.statusCode() + (apiMessage(r.body()).isEmpty() ? "" : ": " + apiMessage(r.body())));
-            }
-            JsonObject root = JsonParser.parseString(r.body()).getAsJsonObject();
-            JsonObject artists = root.has("artists") && root.get("artists").isJsonObject() ? root.getAsJsonObject("artists") : new JsonObject();
-            if (first) { total = (int) lng(artists, "total"); first = false; }
-            JsonArray arr = artists.has("items") && artists.get("items").isJsonArray() ? artists.getAsJsonArray("items") : new JsonArray();
-            int got = 0;
-            for (JsonElement el : arr) { got++; if (el.isJsonObject()) out.add(el.getAsJsonObject()); }
-            JsonObject cursors = artists.has("cursors") && artists.get("cursors").isJsonObject() ? artists.getAsJsonObject("cursors") : new JsonObject();
-            String nextAfter = str(cursors, "after");
-            if (got == 0 || nextAfter.isEmpty() || nextAfter.equals(after)) break;
-            after = nextAfter;
-        }
-        return new PageData(out, total);
     }
 
     private Playlist parsePlaylist(JsonObject p) {
@@ -2482,7 +1950,7 @@ public final class SpotifyClient {
 
         // Regular and private/collaborative playlists.
         try {
-            PageData page = fetchOffsetPages("/me/playlists");
+            SpotifyLibraryApi.PageData page = libraryApi.fetchOffsetPages("/me/playlists");
             for (JsonObject obj : page.objects()) {
                 Playlist p = parsePlaylist(obj);
                 if (p != null && seen.add("playlist:" + p.id())) {
@@ -2504,7 +1972,7 @@ public final class SpotifyClient {
 
         // Saved albums.
         try {
-            PageData page = fetchOffsetPages("/me/albums");
+            SpotifyLibraryApi.PageData page = libraryApi.fetchOffsetPages("/me/albums");
             for (JsonObject wrapper : page.objects()) {
                 LibraryEntry entry = albumEntry(nested(wrapper, "album"));
                 if (entry != null && seen.add(entry.key())) all.add(entry);
@@ -2522,7 +1990,7 @@ public final class SpotifyClient {
 
         // Followed artists (cursor pagination rather than offset pagination).
         try {
-            PageData page = fetchFollowedArtists();
+            SpotifyLibraryApi.PageData page = libraryApi.fetchFollowedArtists();
             for (JsonObject obj : page.objects()) {
                 LibraryEntry entry = artistEntry(obj);
                 if (entry != null && seen.add(entry.key())) all.add(entry);
@@ -2540,7 +2008,7 @@ public final class SpotifyClient {
 
         // Liked songs are a synthetic collection backed by /me/tracks.
         try {
-            PageData page = fetchOffsetPages("/me/tracks");
+            SpotifyLibraryApi.PageData page = libraryApi.fetchOffsetPages("/me/tracks");
             List<Item> liked = new ArrayList<>();
             String cover = "";
             for (JsonObject wrapper : page.objects()) {
@@ -2565,7 +2033,7 @@ public final class SpotifyClient {
 
         // Saved podcast shows.
         try {
-            PageData page = fetchOffsetPages("/me/shows");
+            SpotifyLibraryApi.PageData page = libraryApi.fetchOffsetPages("/me/shows");
             for (JsonObject wrapper : page.objects()) {
                 LibraryEntry entry = showEntry(nested(wrapper, "show"));
                 if (entry != null && seen.add(entry.key())) all.add(entry);
@@ -2583,7 +2051,7 @@ public final class SpotifyClient {
 
         // Saved episodes as a single collection.
         try {
-            PageData page = fetchOffsetPages("/me/episodes");
+            SpotifyLibraryApi.PageData page = libraryApi.fetchOffsetPages("/me/episodes");
             List<Item> savedEpisodes = new ArrayList<>();
             String cover = "";
             for (JsonObject wrapper : page.objects()) {
@@ -2612,7 +2080,7 @@ public final class SpotifyClient {
 
         // Audiobooks.
         try {
-            PageData page = fetchOffsetPages("/me/audiobooks");
+            SpotifyLibraryApi.PageData page = libraryApi.fetchOffsetPages("/me/audiobooks");
             for (JsonObject wrapper : page.objects()) {
                 LibraryEntry entry = audiobookEntry(nested(wrapper, "audiobook"));
                 if (entry != null && seen.add(entry.key())) all.add(entry);
@@ -2755,26 +2223,29 @@ public final class SpotifyClient {
 
         if (shouldStart.get()) {
             exec.submit(() -> {
+                List<Item> loadedItems = null;
                 try {
-                    loadItems(entry, key);
+                    loadedItems = loadItems(entry, key);
                 } catch (Exception e) {
                     itemErrors.put(key, "Содержимое: " + errText(e));
                 } finally {
-                    future.complete(cachedItems(key));
+                    List<Item> cachedResult = cachedItems(key);
+                    future.complete(cachedResult != null ? cachedResult : loadedItems);
                     itemLoads.remove(key, future);
+                    trimItemCache();
                 }
             });
         }
         return future;
     }
 
-    private void loadItems(LibraryEntry entry, String key) throws Exception {
+    private List<Item> loadItems(LibraryEntry entry, String key) throws Exception {
         List<Item> out = new ArrayList<>();
         String playlistSnapshotAtStart = "playlist".equals(entry.kind())
                 ? playlistSnapshotIds.getOrDefault(entry.id(), "") : "";
-        int offset = 0;
+        long offset = 0L;
         boolean failed = false;
-        while (offset < 1000) {
+        while (true) {
             String endpoint;
             switch (entry.kind()) {
                 case "playlist" -> endpoint = "/playlists/" + entry.id() + "/items";
@@ -2784,7 +2255,7 @@ public final class SpotifyClient {
                 case "audiobook" -> endpoint = "/audiobooks/" + entry.id() + "/chapters";
                 default -> {
                     itemErrors.put(key, "Для этого раздела список элементов не поддерживается.");
-                    return;
+                    return null;
                 }
             }
             String separator = endpoint.contains("?") ? "&" : "?";
@@ -2827,9 +2298,9 @@ public final class SpotifyClient {
                 }
             }
             cacheItems(key, new ArrayList<>(out));
-            boolean hasNext = page.has("next") && !page.get("next").isJsonNull();
-            if (!hasNext || got == 0) break;
-            offset += got;
+            long nextOffset = SpotifyLibraryApi.nextOffset(page, offset, got);
+            if (nextOffset < 0L) break;
+            offset = nextOffset;
         }
         if (!failed) {
             cacheItemsAndTimestamp(key, List.copyOf(out));
@@ -2852,6 +2323,7 @@ public final class SpotifyClient {
             // mark the incomplete result as a fresh cache entry.
             cacheItems(key, List.copyOf(out));
         }
+        return failed && out.isEmpty() ? null : List.copyOf(out);
     }
 
     /**
