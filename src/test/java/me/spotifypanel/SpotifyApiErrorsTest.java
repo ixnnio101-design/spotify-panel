@@ -1,0 +1,35 @@
+package me.spotifypanel;
+
+import org.junit.jupiter.api.Test;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+final class SpotifyApiErrorsTest {
+    @Test
+    void recognizesQuotaExceededAtRootLevel() {
+        assertTrue(SpotifyApiErrors.isQuotaExceeded("""
+                {"status":429,"reason":"QUOTA_EXCEEDED","message":"quota exceeded"}
+                """));
+    }
+
+    @Test
+    void recognizesNestedQuotaExceededReason() {
+        assertTrue(SpotifyApiErrors.isQuotaExceeded("""
+                {"error":{"status":429,"reason":"QUOTA_EXCEEDED","message":"quota exceeded"}}
+                """));
+    }
+
+    @Test
+    void doesNotConfuseOrdinaryRateLimitWithQuotaExhaustion() {
+        assertFalse(SpotifyApiErrors.isQuotaExceeded("""
+                {"status":429,"message":"Too Many Requests"}
+                """));
+    }
+
+    @Test
+    void extractsAnUsefulSpotifyErrorMessage() {
+        assertEquals("quota exceeded", SpotifyApiErrors.message("""
+                {"error":{"reason":"QUOTA_EXCEEDED","message":"quota exceeded"}}
+                """));
+    }
+}
