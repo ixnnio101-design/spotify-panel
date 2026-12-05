@@ -1,5 +1,6 @@
 package me.spotifypanel;
 
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.rendering.v1.world.WorldRenderContext;
 import net.fabricmc.fabric.api.client.rendering.v1.world.WorldRenderEvents;
 import net.minecraft.client.MinecraftClient;
@@ -52,11 +53,16 @@ public final class EasterEggRenderer {
     private static final int PATCH_ROWS = 14;
     private static final double SKY_ELEVATION = Math.toRadians(22.0);
 
-    // RGB565 is used to keep the decoded 197-frame animation's RAM footprint bounded.
+    // RGB565 keeps the decoded 197-frame animation's RAM footprint bounded.
+    private enum GifLoadState { NOT_REQUESTED, LOADING, LOADED, FAILED }
+
     private static volatile short[][] framePixels;
     private static int frameWidth;
     private static int frameHeight;
-    private static boolean loadAttempted;
+    private static GifLoadState gifLoadState = GifLoadState.NOT_REQUESTED;
+    private static long loadGeneration;
+    private static String activeTargetTrackUri = "";
+    private static String releasedAtEndTrackUri = "";
     private static NativeImageBackedTexture texture;
     private static int uploadedFrame = -1;
 
@@ -71,13 +77,93 @@ public final class EasterEggRenderer {
 
     public static void register() {
         WorldRenderEvents.BEFORE_TRANSLUCENT.register(EasterEggRenderer::draw);
+        ClientTickEvents.END_CLIENT_TICK.register(EasterEggRenderer::updateGifLifecycle);
+    }
 
-        // Decode the embedded GIF away from the render thread. GPU texture creation
-        // and frame uploads still happen on the client render thread.
-        Thread preloader = new Thread(EasterEggRenderer::ensureGifLoaded,
-                "SpotifyPanel-EasterEgg-Preloader");
-        preloader.setDaemon(true);
-        preloader.start();
+    /**
+     * Starts GIF decoding only while the target track is selected and playing.
+     * Playback changes are observed on client ticks, including while no world is rendered.
+     */
+    private static void updateGifLifecycle(MinecraftClient client) {
+        SpotifyClient spotify = SpotifyPanelMod.spotify;
+        SpotifyClient.Snapshot snapshot = spotify == null ? null : spotify.snapshot();
+
+        String nextTrackUri = isTargetTrackSelected(snapshot)
+                ? snapshot.track().uri() : "";
+        if (nextTrackUri == null || nextTrackUri.isBlank()) {
+            nextTrackUri = "";
+        }
+
+        if (!nextTrackUri.equals(activeTargetTrackUri)) {
+            releaseGif(client);
+            activeTargetTrackUri = nextTrackUri;
+            releasedAtEndTrackUri = "";
+        }
+
+        if (nextTrackUri.isEmpty() || snapshot == null) {
+            return;
+        }
+
+        if (!snapshot.playing()) {
+            long durationMs = snapshot.track().durationMs();
+            if (durationMs > 0 && snapshot.currentProgress() >= durationMs - 1_000L
+                    && !nextTrackUri.equals(releasedAtEndTrackUri)) {
+                // Spotify can keep the ended track selected with playing=false.
+                releaseGif(client);
+                releasedAtEndTrackUri = nextTrackUri;
+            }
+            return;
+        }
+
+        releasedAtEndTrackUri = "";
+        if (gifLoadState != GifLoadState.NOT_REQUESTED) {
+            return;
+        }
+
+        gifLoadState = GifLoadState.LOADING;
+        long generation = loadGeneration;
+        String requestedTrackUri = nextTrackUri;
+
+        Thread loader = new Thread(() -> {
+            DecodedGif decoded = decodeGif();
+            client.execute(() -> {
+                // A track may have changed while ImageIO was decoding. Discard stale data.
+                if (generation != loadGeneration
+                        || !requestedTrackUri.equals(activeTargetTrackUri)
+                        || gifLoadState != GifLoadState.LOADING) {
+                    return;
+                }
+
+                if (decoded == null) {
+                    gifLoadState = GifLoadState.FAILED;
+                    return;
+                }
+
+                frameWidth = decoded.width();
+                frameHeight = decoded.height();
+                framePixels = decoded.frames();
+                gifLoadState = GifLoadState.LOADED;
+            });
+        }, "SpotifyPanel-EasterEgg-Decoder");
+        loader.setDaemon(true);
+        loader.start();
+    }
+
+    /** Releases decoded RAM data and the GPU texture. Must run on the client thread. */
+    private static void releaseGif(MinecraftClient client) {
+        loadGeneration++;
+        gifLoadState = GifLoadState.NOT_REQUESTED;
+        framePixels = null;
+        frameWidth = 0;
+        frameHeight = 0;
+        uploadedFrame = -1;
+        activeCueStart = -1L;
+        skyBasisCaptured = false;
+
+        if (texture != null) {
+            client.getTextureManager().destroyTexture(TEXTURE_ID);
+            texture = null;
+        }
     }
 
     private static void draw(WorldRenderContext context) {
@@ -154,9 +240,9 @@ public final class EasterEggRenderer {
         return dayTime >= 13_000L && dayTime < 23_000L;
     }
 
-    private static boolean isTargetTrackPlaying(SpotifyClient.Snapshot snapshot) {
+    private static boolean isTargetTrackSelected(SpotifyClient.Snapshot snapshot) {
         if (snapshot == null || snapshot.status() != SpotifyClient.Status.ACTIVE
-                || !snapshot.playing() || snapshot.track() == null) {
+                || snapshot.track() == null) {
             return false;
         }
 
@@ -165,6 +251,10 @@ public final class EasterEggRenderer {
         String artists = track.artists() == null ? "" : track.artists().toLowerCase(Locale.ROOT);
         return (title.equalsIgnoreCase("E.T.") || title.equalsIgnoreCase("E.T"))
                 && artists.contains("toy-box");
+    }
+
+    private static boolean isTargetTrackPlaying(SpotifyClient.Snapshot snapshot) {
+        return snapshot != null && snapshot.playing() && isTargetTrackSelected(snapshot);
     }
 
     /** Capture the compass direction once for this track; the patch no longer follows the camera. */
@@ -180,11 +270,7 @@ public final class EasterEggRenderer {
         skyUp = new Vec3d(sinYaw * sinElevation, cosElevation, -cosYaw * sinElevation);
     }
 
-    private static boolean ensureGifLoaded() {
-        if (framePixels != null) return true;
-        if (loadAttempted) return false;
-        loadAttempted = true;
-
+    private static DecodedGif decodeGif() {
         try (InputStream stream = EasterEggRenderer.class.getResourceAsStream(GIF_RESOURCE)) {
             if (stream == null) {
                 throw new IllegalStateException("Missing embedded GIF resource: " + GIF_RESOURCE);
@@ -201,18 +287,18 @@ public final class EasterEggRenderer {
                 ImageReader reader = readers.next();
                 try {
                     reader.setInput(imageInput, false, false);
-                    frameWidth = reader.getWidth(0);
-                    frameHeight = reader.getHeight(0);
+                    int decodedWidth = reader.getWidth(0);
+                    int decodedHeight = reader.getHeight(0);
                     int frameCount = Math.max(0, Math.min(240, reader.getNumImages(true)));
-                    if (frameCount < 2 || frameWidth < 720 || frameHeight < 720) {
+                    if (frameCount < 2 || decodedWidth < 720 || decodedHeight < 720) {
                         throw new IllegalStateException("Embedded animation must be at least 720x720 and animated");
                     }
 
-                    BufferedImage canvas = new BufferedImage(frameWidth, frameHeight,
+                    BufferedImage canvas = new BufferedImage(decodedWidth, decodedHeight,
                             BufferedImage.TYPE_INT_ARGB);
-                    short[][] decoded = new short[frameCount][frameWidth * frameHeight];
+                    short[][] decoded = new short[frameCount][decodedWidth * decodedHeight];
                     String previousDisposal = "none";
-                    Rectangle previousRect = new Rectangle(0, 0, frameWidth, frameHeight);
+                    Rectangle previousRect = new Rectangle(0, 0, decodedWidth, decodedHeight);
                     BufferedImage restorePrevious = null;
 
                     for (int frameIndex = 0; frameIndex < frameCount; frameIndex++) {
@@ -236,8 +322,8 @@ public final class EasterEggRenderer {
                         Node descriptor = findChild(metadata, "ImageDescriptor");
                         int left = intAttribute(descriptor, "imageLeftPosition", 0);
                         int top = intAttribute(descriptor, "imageTopPosition", 0);
-                        int imageWidth = intAttribute(descriptor, "imageWidth", frameWidth);
-                        int imageHeight = intAttribute(descriptor, "imageHeight", frameHeight);
+                        int imageWidth = intAttribute(descriptor, "imageWidth", decodedWidth);
+                        int imageHeight = intAttribute(descriptor, "imageHeight", decodedHeight);
                         Rectangle currentRect = new Rectangle(left, top, imageWidth, imageHeight);
 
                         Node control = findChild(metadata, "GraphicControlExtension");
@@ -256,8 +342,8 @@ public final class EasterEggRenderer {
 
                         short[] pixels = decoded[frameIndex];
                         int pixelIndex = 0;
-                        for (int y = 0; y < frameHeight; y++) {
-                            for (int x = 0; x < frameWidth; x++) {
+                        for (int y = 0; y < decodedHeight; y++) {
+                            for (int x = 0; x < decodedWidth; x++) {
                                 int argb = canvas.getRGB(x, y);
                                 int red = (argb >>> 19) & 0x1F;
                                 int green = (argb >>> 10) & 0x3F;
@@ -269,7 +355,7 @@ public final class EasterEggRenderer {
                         previousDisposal = disposal;
                         previousRect = currentRect;
                     }
-                    framePixels = decoded;
+                    return new DecodedGif(decodedWidth, decodedHeight, decoded);
                 } finally {
                     reader.dispose();
                 }
@@ -277,10 +363,11 @@ public final class EasterEggRenderer {
         } catch (Exception exception) {
             System.err.println("[SpotifyPanel] Could not load embedded E.T. easter egg GIF: "
                     + exception.getMessage());
-            return false;
+            return null;
         }
-        return true;
     }
+
+    private record DecodedGif(int width, int height, short[][] frames) {}
 
     private static Node findChild(Node parent, String name) {
         if (parent == null) return null;
