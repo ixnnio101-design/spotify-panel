@@ -21,6 +21,8 @@ import java.util.List;
  * Плавающая панель в стиле приложения Spotify. Привязана к точке в мире рядом с игроком,
  * плавно догоняет его при движении, масштабируется с расстоянием. Кликается мышью, когда открыт чат.
  */
+/** @deprecated Legacy HUD renderer; the active interface is the 3D WorldPanel. */
+@Deprecated(forRemoval = true)
 public final class PanelRenderer {
     private static final int W = 350, H = 250;
     private static final int SBR = 120;   // правый край сайдбара
