@@ -258,7 +258,7 @@ public final class WorldPanel {
     private static GLFWKeyCallback previousKey;
 
     // Search is owned by the world-space panel; only its API call runs asynchronously.
-    private static String searchText = "";
+    private static final SearchTextEditor searchEditor = new SearchTextEditor();
     private static boolean searchFocused;
     private static boolean searchLoading;
     private static String searchError = "";
@@ -714,9 +714,9 @@ public final class WorldPanel {
         inputHookWindow = handle;
         previousChar = GLFW.glfwSetCharCallback(handle, (window, codepoint) -> {
             if (searchFocused) {
-                if (Character.isValidCodePoint(codepoint) && !Character.isISOControl(codepoint)) {
-                    String value = searchText + new String(Character.toChars(codepoint));
-                    if (value.codePointCount(0, value.length()) <= 96) setSearchText(value);
+                if (Character.isValidCodePoint(codepoint) && !Character.isISOControl(codepoint)
+                        && searchEditor.insert(new String(Character.toChars(codepoint)))) {
+                    setSearchText(searchEditor.text());
                 }
                 return;
             }
@@ -726,19 +726,21 @@ public final class WorldPanel {
             if (searchFocused) {
                 if (action == GLFW.GLFW_PRESS || action == GLFW.GLFW_REPEAT) {
                     boolean control = (mods & (GLFW.GLFW_MOD_CONTROL | GLFW.GLFW_MOD_SUPER)) != 0;
-                    if (key == GLFW.GLFW_KEY_BACKSPACE) {
-                        if (!searchText.isEmpty()) {
-                            int end = searchText.offsetByCodePoints(searchText.length(), -1);
-                            setSearchText(searchText.substring(0, end));
-                        }
-                    } else if (key == GLFW.GLFW_KEY_DELETE || (control && key == GLFW.GLFW_KEY_A)) {
-                        setSearchText("");
+                    if (control && key == GLFW.GLFW_KEY_A) {
+                        searchEditor.selectAll();
+                        paintedCaretPhase = Long.MIN_VALUE;
+                    } else if (key == GLFW.GLFW_KEY_BACKSPACE) {
+                        if (searchEditor.backspace()) setSearchText(searchEditor.text());
+                    } else if (key == GLFW.GLFW_KEY_DELETE) {
+                        if (searchEditor.delete()) setSearchText(searchEditor.text());
                     } else if (key == GLFW.GLFW_KEY_ENTER || key == GLFW.GLFW_KEY_KP_ENTER
                             || key == GLFW.GLFW_KEY_ESCAPE) {
                         searchFocused = false;
+                        searchEditor.clearSelection();
+                        paintedCaretPhase = Long.MIN_VALUE;
                     }
                 }
-                // Keep keyboard shortcuts and navigation out of the Minecraft chat while
+                // Keep keyboard shortcuts and navigation out of Minecraft chat while
                 // the search field owns focus; text itself arrives through the char callback.
                 return;
             }
@@ -747,30 +749,30 @@ public final class WorldPanel {
     }
 
     private static void setSearchText(String value) {
-        searchText = value == null ? "" : value;
+        searchEditor.setText(value);
         searchGeneration++;
         searchResults = List.of();
         searchError = "";
         searchLoading = false;
         trackScroll = 0;
         trackScrollVisual = 0.0;
-        searchDebounceAtMs = searchText.isBlank() ? 0 : System.currentTimeMillis() + 320;
+        searchDebounceAtMs = searchEditor.text().isBlank() ? 0 : System.currentTimeMillis() + 320;
     }
 
     private static boolean searchMode() {
-        return !searchText.isBlank();
+        return !searchEditor.text().isBlank();
     }
 
     private static void runPendingSearch(MinecraftClient mc) {
         if (searchDebounceAtMs == 0 || System.currentTimeMillis() < searchDebounceAtMs) return;
-        String query = searchText.trim();
+        String query = searchEditor.text().trim();
         long generation = searchGeneration;
         searchDebounceAtMs = 0;
         if (query.isEmpty()) return;
         searchLoading = true;
         searchError = "";
         SpotifyPanelMod.spotify.searchTracks(query).whenComplete((result, failure) -> mc.execute(() -> {
-            if (generation != searchGeneration || !query.equals(searchText.trim())) return;
+            if (generation != searchGeneration || !query.equals(searchEditor.text().trim())) return;
             searchLoading = false;
             if (failure != null) {
                 searchResults = List.of();
@@ -1029,7 +1031,7 @@ public final class WorldPanel {
         boolean selectionChanged = !selectedKey.equals(paintedSelectedKey);
         boolean itemsChanged = items != paintedItemsRef;
         boolean modeChanged = isSearchMode != paintedSearchMode;
-        boolean searchTextChanged = !searchText.equals(paintedSearchText);
+        boolean searchTextChanged = !searchEditor.text().equals(paintedSearchText);
         boolean searchFocusChanged = searchFocused != paintedSearchFocused;
         boolean searchLoadingChanged = searchLoading != paintedSearchLoading;
         boolean searchPreparing = searchDebounceAtMs > 0;
@@ -1083,6 +1085,7 @@ public final class WorldPanel {
         }
 
         if (searchTextChanged || searchFocusChanged || searchPreparingChanged
+                || (searchFocused && searchEditor.allSelected())
                 || (searchFocused && (System.currentTimeMillis() / 500L) != paintedCaretPhase)) {
             repaintRegion(overlayTexture, searchBarRect(), WorldPanel::paintSearchBar);
             paintedCaretPhase = searchFocused ? System.currentTimeMillis() / 500L : Long.MIN_VALUE;
@@ -1295,7 +1298,7 @@ public final class WorldPanel {
         paintedItemsRef = items;
         paintedSearchResultsRef = searchResults;
         paintedSearchMode = isSearchMode;
-        paintedSearchText = searchText;
+        paintedSearchText = searchEditor.text();
         paintedSearchFocused = searchFocused;
         paintedSearchLoading = searchLoading;
         paintedSearchPreparing = searchDebounceAtMs > 0;
@@ -1570,14 +1573,22 @@ public final class WorldPanel {
         g.drawOval(iconX, iconY - 5, 13, 13);
         g.drawLine(iconX + 11, iconY + 7, iconX + 19, iconY + 15);
 
-        String shown = searchText.isEmpty() ? "Поиск треков" : searchText;
+        String shown = searchEditor.text().isEmpty() ? "Поиск треков" : searchEditor.text();
         int textX = x0 + 47;
         int baseline = y0 + (y1 - y0) / 2 + 8;
-        g.setFont(new Font(Font.SANS_SERIF, searchText.isEmpty() ? Font.PLAIN : Font.BOLD, 22));
-        Color textColor = searchText.isEmpty() ? new Color(162, 180, 168) : new Color(248, 252, 249);
+        g.setFont(new Font(Font.SANS_SERIF, searchEditor.text().isEmpty() ? Font.PLAIN : Font.BOLD, 22));
+        Color textColor = searchEditor.text().isEmpty() ? new Color(162, 180, 168) : new Color(248, 252, 249);
         String fitted = fit(g, shown, x1 - textX - 42);
+        FontMetrics textMetrics = g.getFontMetrics();
+        if (searchEditor.allSelected() && searchFocused) {
+            g.setColor(new Color(42, 116, 82, 220));
+            g.fillRoundRect(textX - 2, baseline - textMetrics.getAscent(),
+                    Math.max(4, textMetrics.stringWidth(fitted) + 4),
+                    textMetrics.getAscent() + textMetrics.getDescent(), 4, 4);
+        }
         drawReadableText(g, fitted, textX, baseline, textColor);
-        if (searchFocused && (System.currentTimeMillis() / 500L) % 2L == 0L) {
+        if (searchFocused && !searchEditor.allSelected()
+                && (System.currentTimeMillis() / 500L) % 2L == 0L) {
             int caretX = textX + g.getFontMetrics().stringWidth(fitted) + 2;
             caretX = Math.min(caretX, x1 - 40);
             g.setColor(new Color(30, 215, 96));
@@ -1586,7 +1597,7 @@ public final class WorldPanel {
 
         int clearX = x1 - 27;
         g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 23));
-        g.setColor(searchText.isEmpty() ? new Color(90, 110, 96) : new Color(230, 240, 233));
+        g.setColor(searchEditor.text().isEmpty() ? new Color(90, 110, 96) : new Color(230, 240, 233));
         drawUiText(g, "×", clearX, baseline, g.getColor());
     }
 
@@ -1599,7 +1610,7 @@ public final class WorldPanel {
         drawUiText(g, "РЕЗУЛЬТАТЫ ПОИСКА", x0 + 13, y0 + 22, g.getColor());
         g.setFont(new Font(Font.SANS_SERIF, Font.PLAIN, 14));
         g.setColor(new Color(184, 201, 189));
-        String queryLabel = fit(g, searchText, Math.max(40, x1 - x0 - 230));
+        String queryLabel = fit(g, searchEditor.text(), Math.max(40, x1 - x0 - 230));
         drawUiText(g, queryLabel, x0 + 210, y0 + 22, g.getColor());
         g.setColor(new Color(255, 255, 255, 48));
         g.drawLine(x0 + 10, y0 + 31, x1 - 10, y0 + 31);
