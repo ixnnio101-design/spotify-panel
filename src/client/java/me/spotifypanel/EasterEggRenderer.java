@@ -199,7 +199,7 @@ public final class EasterEggRenderer {
         patchNormal = forward.negate();
 
         // World coordinates are captured once, not recalculated from the camera each frame.
-        patchCenterWorld = camera.getPos()
+        patchCenterWorld = camera.getCameraPos()
                 .add(forward.multiply(PATCH_DISTANCE))
                 .add(0.0, PATCH_HEIGHT_ABOVE_EYES, 0.0);
     }
@@ -460,7 +460,7 @@ public final class EasterEggRenderer {
     private static void renderFlatPatch(WorldRenderContext context, MinecraftClient client, int alpha) {
         if (patchCenterWorld == null || patchRight == null || patchNormal == null) return;
 
-        Vec3d cameraPosition = client.gameRenderer.getCamera().getPos();
+        Vec3d cameraPosition = client.gameRenderer.getCamera().getCameraPos();
         Vec3d center = patchCenterWorld.subtract(cameraPosition);
         Vec3d halfRight = patchRight.multiply(PATCH_WIDTH_BLOCKS * 0.5);
         double aspect = frameWidth > 0 && frameHeight > 0
