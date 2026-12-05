@@ -1,5 +1,6 @@
-package me.spotifypanel;
+package me.spotifypanel.integrations.spotify;
 
+import me.spotifypanel.SpotifyPanelMod;
 import net.fabricmc.fabric.api.client.rendering.v1.world.WorldRenderContext;
 import net.fabricmc.fabric.api.client.rendering.v1.world.WorldRenderEvents;
 import net.minecraft.client.MinecraftClient;
