@@ -534,28 +534,7 @@ public final class LibraryManager {
                 (int) lng(book, "total_chapters"), bestImage(book), uri, "audiobook");
     }
 
-    private static Item SpotifyData.parseTrackItem(JsonObject item) {
-        String uri = str(item, "uri");
-        if (uri.isEmpty()) return null;
-        String albumUri = "";
-        if (item.has("album") && item.get("album").isJsonObject()) {
-            JsonObject album = item.getAsJsonObject("album");
-            albumUri = str(album, "uri");
-            if (albumUri.isEmpty()) {
-                String albumId = str(album, "id");
-                if (!albumId.isEmpty()) albumUri = "spotify:album:" + albumId;
-            }
-        }
-        String coverUrl = "";
-        String albumName = "";
-        if (item.has("album") && item.get("album").isJsonObject()) {
-            JsonObject album = item.getAsJsonObject("album");
-            coverUrl = bestImage(album);
-            albumName = str(album, "name");
-        }
-        return new Item(str(item, "name"), artistsOf(item), lng(item, "duration_ms"),
-                uri, albumUri, coverUrl, albumName, isrcOf(item));
-    }
+
 
     private void loadLibrary() {
         List<LibraryEntry> previousLibrary = library;
