@@ -101,7 +101,7 @@ final class TokenCipher {
     static void restrictFilePermissions(Path path) {
         try {
             Files.setPosixFilePermissions(path, PosixFilePermissions.fromString("rw-------"));
-        } catch (UnsupportedOperationException | IOException ignored) {
+        } catch (UnsupportedOperationException | IOException | SecurityException ignored) {
             // Windows and filesystems without POSIX permissions use the directory's ACL.
         }
     }

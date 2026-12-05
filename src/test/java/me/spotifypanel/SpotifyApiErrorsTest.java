@@ -28,7 +28,7 @@ final class SpotifyApiErrorsTest {
 
     @Test
     void extractsAnUsefulSpotifyErrorMessage() {
-        assertEquals("quota exceeded", SpotifyApiErrors.message("""
+        assertEquals("Квота Spotify API исчерпана (QUOTA_EXCEEDED)", SpotifyApiErrors.message("""
                 {"error":{"reason":"QUOTA_EXCEEDED","message":"quota exceeded"}}
                 """));
     }

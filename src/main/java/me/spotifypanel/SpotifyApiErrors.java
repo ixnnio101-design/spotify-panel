@@ -13,6 +13,7 @@ final class SpotifyApiErrors {
     }
 
     static String message(String body) {
+        if (isQuotaExceeded(body)) return "Квота Spotify API исчерпана (QUOTA_EXCEEDED)";
         JsonObject root = parse(body);
         if (root == null) return "";
         JsonObject error = object(root.get("error"));
