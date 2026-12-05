@@ -25,8 +25,6 @@ import java.util.function.Consumer;
 import java.util.stream.Collectors;
 import static me.spotifypanel.SpotifyClient.*;
 import static me.spotifypanel.SpotifyData.*;
-
-/** Owns Spotify library metadata, pagination, item loading and bounded item caches. */
 public final class LibraryManager {
  private static final Logger LOG=LoggerFactory.getLogger("spotifypanel");
  private final SpotifyAuth auth;
@@ -61,7 +59,6 @@ public final class LibraryManager {
     private static final long PLAYLIST_ITEMS_REFRESH_INTERVAL_MS = 120_000L;
     private static final long FULL_LIBRARY_REFRESH_INTERVAL_MS = 30 * 60_000L;
 
- private record PageData(List<JsonObject> objects,int total){}
  public LibraryManager(SpotifyAuth auth,SpotifyApi spotifyApi,ScheduledExecutorService exec){this.auth=auth;this.spotifyApi=spotifyApi;this.exec=exec;}
  public void setLikedQueueUpdater(Consumer<List<Item>> updater){likedQueueUpdater=updater==null?ignored->{}:updater;}
  public void start(){exec.scheduleWithFixedDelay(this::refreshVisibleCoreLibrary,120,120,TimeUnit.SECONDS);}
@@ -926,8 +923,6 @@ public final class LibraryManager {
      */
 
 
- public void clearRamCaches(){
-  synchronized(itemCacheLock){itemErrors.clear();itemsTime.clear();items.clear();itemCacheLru.clear();cachedItemRecords=0;}
- }
+ public void clearRamCaches(){synchronized(itemCacheLock){itemErrors.clear();itemsTime.clear();items.clear();itemCacheLru.clear();cachedItemRecords=0;}}
  public String ramCacheSummary(){return cachedItemRecordCount()+" (LRU-лимит "+MAX_CACHED_ITEM_RECORDS+"; избранное и сохранённые эпизоды закреплены)";}
 }

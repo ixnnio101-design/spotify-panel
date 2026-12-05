@@ -21,8 +21,6 @@ import java.util.function.Consumer;
 import java.util.function.UnaryOperator;
 import static me.spotifypanel.SpotifyClient.*;
 import static me.spotifypanel.SpotifyData.*;
-
-/** Owns player polling, optimistic state, playback commands and the Liked Songs queue. */
 public final class PlaybackController {
  private static final Logger LOG=LoggerFactory.getLogger("spotifypanel");
  private final SpotifyAuth auth;
@@ -31,11 +29,6 @@ public final class PlaybackController {
  private final LibraryManager libraryManager;
  private final LyricsManager lyricsManager;
  private final ExecutorService ctl=Executors.newSingleThreadExecutor(task->{Thread t=new Thread(task,"spotifypanel-ctl");t.setDaemon(true);return t;});
-    private final ExecutorService ctl = Executors.newSingleThreadExecutor(r -> {
-        Thread t = new Thread(r, "spotifypanel-ctl");
-        t.setDaemon(true);
-        return t;
-    });
     private final Object pollLock = new Object();
     // Serializes playback-intent changes with commits from /me/player responses.
     private final Object playbackStateLock = new Object();
@@ -53,8 +46,6 @@ public final class PlaybackController {
     /** До этого момента ответы опроса игнорируются: на экране то, что игрок только что нажал (без «отскока»). */
     private volatile long ignorePollUntil = 0;
     private volatile long lastLocalAt = 0;
-
-    private volatile Snapshot snapshot = Snapshot.of(Status.LOGGED_OUT);
 
     private volatile Snapshot snapshot = Snapshot.of(Status.LOGGED_OUT);
 
@@ -79,9 +70,7 @@ public final class PlaybackController {
     private volatile long optimisticTrackSetAtMs = 0;
 
 
- public PlaybackController(SpotifyAuth auth,SpotifyApi spotifyApi,ScheduledExecutorService exec,LibraryManager libraryManager,LyricsManager lyricsManager){
-  this.auth=auth;this.spotifyApi=spotifyApi;this.exec=exec;this.libraryManager=libraryManager;this.lyricsManager=lyricsManager;
- }
+ public PlaybackController(SpotifyAuth auth,SpotifyApi spotifyApi,ScheduledExecutorService exec,LibraryManager libraryManager,LyricsManager lyricsManager){this.auth=auth;this.spotifyApi=spotifyApi;this.exec=exec;this.libraryManager=libraryManager;this.lyricsManager=lyricsManager;}
  public void start(){exec.scheduleWithFixedDelay(this::poll,1,2,TimeUnit.SECONDS);}
  boolean isLyricsTrackCurrent(String uri){Snapshot actual=snapshot;if(actual.track()!=null&&uri.equals(actual.track().uri()))return true;Track pending=optimisticTrack;return pending!=null&&uri.equals(pending.uri())&&System.currentTimeMillis()<optimisticTrackUntilMs;}
     public Snapshot snapshot() {

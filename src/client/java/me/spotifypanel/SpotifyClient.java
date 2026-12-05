@@ -118,20 +118,13 @@ public final class SpotifyClient {
             return new Snapshot(status, playing, track, progressMs, fetchedAtMs, device, volume, shuffle, mode, error);
         }
     }
- private final SpotifyApi spotifyApi;
- private final CacheManager cacheManager;
- private final ScheduledExecutorService exec;
- private final LyricsManager lyricsManager;
- private final ArtworkManager artworkManager;
- private final LibraryManager libraryManager;
- private final PlaybackController playbackController;
+ private final SpotifyApi spotifyApi;private final CacheManager cacheManager;private final ScheduledExecutorService exec;
+ private final LyricsManager lyricsManager;private final ArtworkManager artworkManager;private final LibraryManager libraryManager;private final PlaybackController playbackController;
  public SpotifyClient(SpotifyAuth auth,CacheManager cacheManager){
   this.spotifyApi=new SpotifyApi(auth);this.cacheManager=cacheManager;this.exec=Executors.newScheduledThreadPool(4,task->{Thread t=new Thread(task,"spotifypanel");t.setDaemon(true);return t;});
-  this.lyricsManager=new LyricsManager();this.artworkManager=new ArtworkManager(cacheManager);
-  this.libraryManager=new LibraryManager(auth,spotifyApi,exec);
+  this.lyricsManager=new LyricsManager();this.artworkManager=new ArtworkManager(cacheManager);this.libraryManager=new LibraryManager(auth,spotifyApi,exec);
   this.playbackController=new PlaybackController(auth,spotifyApi,exec,libraryManager,lyricsManager);
-  this.lyricsManager.setCurrentTrackChecker(playbackController::isLyricsTrackCurrent);
-  this.libraryManager.setLikedQueueUpdater(playbackController::refreshActiveLikedQueue);
+  this.lyricsManager.setCurrentTrackChecker(playbackController::isLyricsTrackCurrent);this.libraryManager.setLikedQueueUpdater(playbackController::refreshActiveLikedQueue);
  }
  public void start(){playbackController.start();libraryManager.start();exec.scheduleWithFixedDelay(cacheManager::maintain,10,10,TimeUnit.MINUTES);}
  public void onPanelOpened(){libraryManager.onPanelOpened();}
@@ -142,34 +135,23 @@ public final class SpotifyClient {
  public Lyrics lyrics(){return lyricsManager.lyrics();}
  public void clearRamCaches(){artworkManager.clearRamCache();lyricsManager.clearRamCache();libraryManager.clearRamCaches();spotifyApi.clearLibraryCache();}
  public String ramCacheSummary(){return artworkManager.ramCacheSummary()+"; тексты: "+lyricsManager.cachedTrackCount()+"/"+lyricsManager.maxCachedTracks()+" треков ("+String.format(java.util.Locale.ROOT,"%.2f МБ",lyricsManager.cachedMegabytes())+" из 8 МБ); записи треков/списков: "+libraryManager.ramCacheSummary();}
- public List<Playlist> playlists(){return libraryManager.playlists();}
- public List<LibraryEntry> library(){return libraryManager.library();}
- public String playlistsError(){return libraryManager.playlistsError();}
- public String libraryError(){return libraryManager.libraryError();}
- public List<Item> items(String key){return libraryManager.items(key);}
- public List<Item> items(LibraryEntry entry){return libraryManager.items(entry);}
- public String itemError(String key){return libraryManager.itemError(key);}
- public String itemError(LibraryEntry entry){return libraryManager.itemError(entry);}
+ public List<Playlist> playlists(){return libraryManager.playlists();}public List<LibraryEntry> library(){return libraryManager.library();}
+ public String playlistsError(){return libraryManager.playlistsError();}public String libraryError(){return libraryManager.libraryError();}
+ public List<Item> items(String key){return libraryManager.items(key);}public List<Item> items(LibraryEntry entry){return libraryManager.items(entry);}
+ public String itemError(String key){return libraryManager.itemError(key);}public String itemError(LibraryEntry entry){return libraryManager.itemError(entry);}
  public CompletableFuture<SearchResults> searchTracks(String query){return libraryManager.searchTracks(query);}
- public void reloadPlaylists(){libraryManager.reloadPlaylists();}
- public int playlistFails(){return libraryManager.playlistFails();}
- public void requestItems(String playlistId,boolean force){libraryManager.requestItems(playlistId,force);}
- public void requestItems(LibraryEntry entry,boolean force){libraryManager.requestItems(entry,force);}
+ public void reloadPlaylists(){libraryManager.reloadPlaylists();}public int playlistFails(){return libraryManager.playlistFails();}
+ public void requestItems(String id,boolean force){libraryManager.requestItems(id,force);}public void requestItems(LibraryEntry entry,boolean force){libraryManager.requestItems(entry,force);}
  public void requestItemsAndThen(LibraryEntry entry,boolean force,Consumer<List<Item>> callback){libraryManager.requestItemsAndThen(entry,force,callback);}
  public void playLibraryEntry(LibraryEntry entry,Consumer<String> err){playbackController.playLibraryEntry(entry,err);}
  public void playLibraryItem(LibraryEntry entry,Item item,Consumer<String> err){playbackController.playLibraryItem(entry,item,err);}
  public void playSearchResult(Item item,Consumer<String> err){playbackController.playSearchResult(item,err);}
  public int[] pixels(String url,int size){return artworkManager.pixels(url,size);}
- public List<String> drainCompletedCoverUrls(){return artworkManager.drainCompletedCoverUrls();}
- public int coverAccentColor(String url){return artworkManager.coverAccentColor(url);}
- public void togglePlay(Consumer<String> err){playbackController.togglePlay(err);}
- public void play(Consumer<String> err){playbackController.play(err);}
- public void pause(Consumer<String> err){playbackController.pause(err);}
- public void next(Consumer<String> err){playbackController.next(err);}
- public void previous(Consumer<String> err){playbackController.previous(err);}
- public void volume(int percent,Consumer<String> err){playbackController.volume(percent,err);}
- public void seek(long ms,Consumer<String> err){playbackController.seek(ms,err);}
- public void shuffle(boolean on,Consumer<String> err){playbackController.shuffle(on,err);}
+ public List<String> drainCompletedCoverUrls(){return artworkManager.drainCompletedCoverUrls();}public int coverAccentColor(String url){return artworkManager.coverAccentColor(url);}
+ public void togglePlay(Consumer<String> err){playbackController.togglePlay(err);}public void play(Consumer<String> err){playbackController.play(err);}
+ public void pause(Consumer<String> err){playbackController.pause(err);}public void next(Consumer<String> err){playbackController.next(err);}
+ public void previous(Consumer<String> err){playbackController.previous(err);}public void volume(int value,Consumer<String> err){playbackController.volume(value,err);}
+ public void seek(long value,Consumer<String> err){playbackController.seek(value,err);}public void shuffle(boolean on,Consumer<String> err){playbackController.shuffle(on,err);}
  public void repeat(String mode,Consumer<String> err){playbackController.repeat(mode,err);}
  public void playContext(String contextUri,String trackUri,Consumer<String> err){playbackController.playContext(contextUri,trackUri,err);}
  public void playUris(List<String> uris,Consumer<String> err){playbackController.playUris(uris,err);}

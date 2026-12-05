@@ -7,8 +7,10 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import java.io.StringReader;
 import java.net.URI;
+import java.net.URLEncoder;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.text.Normalizer;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -32,8 +34,6 @@ import org.w3c.dom.NodeList;
 import org.xml.sax.InputSource;
 import static me.spotifypanel.SpotifyClient.*;
 import static me.spotifypanel.SpotifyData.*;
-
-/** Owns lyrics providers, lookup lifecycle, matching, and bounded RAM cache. */
 public final class LyricsManager {
  private static final Logger LOG=LoggerFactory.getLogger("spotifypanel");
     /** Команды управления идут строго по очереди, чтобы громкость/перемотка не приходили в перепутанном порядке. */
