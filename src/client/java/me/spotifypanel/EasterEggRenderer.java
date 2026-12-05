@@ -212,10 +212,7 @@ public final class EasterEggRenderer {
 
         long elapsedMs = Math.max(0L, progressMs - cueStart);
         int timelineFrame = (int) (elapsedMs * TARGET_FPS / 1_000L);
-        if (gifLoadState == GifLoadState.LOADING || gifLoadState == GifLoadState.LOADED) {
-            requestedFrame = timelineFrame;
-            scheduleGifDecode(loadGeneration);
-        }
+        requestFrame(timelineFrame);
 
         // Keep the most recent decoded frame visible while the next frame is prepared.
         GifFrame frame = readyFrame;
@@ -274,6 +271,16 @@ public final class EasterEggRenderer {
         skyForward = new Vec3d(-sinYaw * cosElevation, sinElevation, cosYaw * cosElevation);
         skyRight = new Vec3d(-cosYaw, 0.0, -sinYaw);
         skyUp = new Vec3d(sinYaw * sinElevation, cosElevation, -cosYaw * sinElevation);
+    }
+
+    private static void requestFrame(int frameIndex) {
+        if (frameIndex < 0 || gifLoadState == GifLoadState.NOT_REQUESTED
+                || gifLoadState == GifLoadState.FAILED) return;
+        int expected = frameCount > 0 ? Math.floorMod(frameIndex, frameCount) : frameIndex;
+        GifFrame current = readyFrame;
+        if (current != null && current.index() == expected) return;
+        requestedFrame = frameIndex;
+        scheduleGifDecode(loadGeneration);
     }
 
     private static void scheduleGifDecode(long generation) {
