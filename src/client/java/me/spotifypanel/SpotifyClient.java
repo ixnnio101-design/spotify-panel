@@ -2877,7 +2877,7 @@ public final class SpotifyClient {
             // mark the incomplete result as a fresh cache entry.
             cacheItems(key, List.copyOf(out));
         }
-        return List.copyOf(out);
+        return failed && out.isEmpty() ? null : List.copyOf(out);
     }
 
     /**
