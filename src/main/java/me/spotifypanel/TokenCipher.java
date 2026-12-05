@@ -65,7 +65,7 @@ final class TokenCipher {
             byte[] ciphertext = Arrays.copyOfRange(payload, IV_BYTES, payload.length);
             Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
             cipher.init(Cipher.DECRYPT_MODE,
-                    new SecretKeySpec(loadOrCreateKey(configDirectory), "AES"),
+                    new SecretKeySpec(loadExistingKey(configDirectory), "AES"),
                     new GCMParameterSpec(TAG_BITS, iv));
             cipher.updateAAD(AAD);
             return new String(cipher.doFinal(ciphertext), java.nio.charset.StandardCharsets.UTF_8);
@@ -88,6 +88,14 @@ final class TokenCipher {
         } catch (FileAlreadyExistsException race) {
             return readKey(keyPath);
         }
+    }
+
+    private static byte[] loadExistingKey(Path configDirectory) throws IOException {
+        Path keyPath = configDirectory.resolve(KEY_FILE);
+        if (!Files.isRegularFile(keyPath)) {
+            throw new IOException("Spotify token encryption key is missing. Run /spotify login again.");
+        }
+        return readKey(keyPath);
     }
 
     private static byte[] readKey(Path keyPath) throws IOException {

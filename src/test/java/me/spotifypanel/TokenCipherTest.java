@@ -42,4 +42,14 @@ final class TokenCipherTest {
 
         assertThrows(IOException.class, () -> TokenCipher.decrypt(tampered, tempDir));
     }
+
+    @Test
+    void doesNotCreateAReplacementKeyWhenTheOriginalIsMissing() throws Exception {
+        String encrypted = TokenCipher.encrypt("refresh-token", tempDir);
+        Path keyFile = tempDir.resolve(".spotify-panel-token.key");
+        java.nio.file.Files.delete(keyFile);
+
+        assertThrows(IOException.class, () -> TokenCipher.decrypt(encrypted, tempDir));
+        assertFalse(java.nio.file.Files.exists(keyFile));
+    }
 }
