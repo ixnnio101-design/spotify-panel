@@ -48,12 +48,11 @@ public final class EasterEggRenderer {
     private static final long FADE_IN_MS = 180L;
     private static final long FADE_OUT_MS = 160L;
     private static final int TARGET_FPS = 30;
-    private static final double SKY_RADIUS = 192.0;
-    private static final double PATCH_WIDTH = Math.toRadians(52.0);
-    private static final double PATCH_HEIGHT = Math.toRadians(40.0);
-    private static final int PATCH_COLUMNS = 18;
-    private static final int PATCH_ROWS = 14;
-    private static final double SKY_ELEVATION = Math.toRadians(22.0);
+    // The effect is anchored once at the first cue for a track.
+    // The quad is deliberately small and flat instead of being wrapped around a sky dome.
+    private static final double PATCH_DISTANCE = 22.0;
+    private static final double PATCH_WIDTH_BLOCKS = 6.0;
+    private static final double PATCH_HEIGHT_ABOVE_EYES = 11.0;
 
     // The full-resolution GIF is decoded on demand, one composited frame at a time.
     // No downsampling or RGB565 conversion is used; only the current ARGB frame is retained.
@@ -78,10 +77,10 @@ public final class EasterEggRenderer {
 
     private static long activeCueStart = -1L;
     private static String capturedTrackUri = "";
-    private static boolean skyBasisCaptured;
-    private static Vec3d skyForward;
-    private static Vec3d skyRight;
-    private static Vec3d skyUp;
+    private static boolean patchAnchorCaptured;
+    private static Vec3d patchCenterWorld;
+    private static Vec3d patchRight;
+    private static Vec3d patchNormal;
 
     private EasterEggRenderer() {}
 
@@ -104,7 +103,10 @@ public final class EasterEggRenderer {
                 ? "" : snapshot.track().uri();
         if (trackUri != null && !trackUri.isBlank() && !trackUri.equals(capturedTrackUri)) {
             capturedTrackUri = trackUri;
-            skyBasisCaptured = false;
+            patchAnchorCaptured = false;
+            patchCenterWorld = null;
+            patchRight = null;
+            patchNormal = null;
         }
 
         boolean targetTrack = isTargetTrackPlaying(snapshot);
@@ -118,9 +120,9 @@ public final class EasterEggRenderer {
 
         long cueStart = cue[0];
         long cueEnd = cue[1];
-        if (!skyBasisCaptured) {
-            captureSkyBasis(client);
-            skyBasisCaptured = true;
+        if (!patchAnchorCaptured) {
+            capturePatchAnchor(client);
+            patchAnchorCaptured = true;
         }
         if (activeCueStart != cueStart) {
             activeCueStart = cueStart;
@@ -148,7 +150,7 @@ public final class EasterEggRenderer {
         }
 
         int alpha = (int) Math.round(255.0 * alphaProgress);
-        renderSkyPatch(context, alpha);
+        renderFlatPatch(context, client, alpha);
     }
 
     private static long[] findCueWindow(long progressMs) {
@@ -181,17 +183,25 @@ public final class EasterEggRenderer {
                 && artists.contains("toy-box");
     }
 
-    /** Capture the compass direction once for this track; the patch no longer follows the camera. */
-    private static void captureSkyBasis(MinecraftClient client) {
-        double yaw = Math.toRadians(client.gameRenderer.getCamera().getYaw());
+    /**
+     * Fix the animation to a real world position at the start of the first cue.
+     * Moving or turning afterwards does not move the image; it remains at this point
+     * for the rest of the track's cue windows.
+     */
+    private static void capturePatchAnchor(MinecraftClient client) {
+        var camera = client.gameRenderer.getCamera();
+        double yaw = Math.toRadians(camera.getYaw());
         double sinYaw = Math.sin(yaw);
         double cosYaw = Math.cos(yaw);
-        double sinElevation = Math.sin(SKY_ELEVATION);
-        double cosElevation = Math.cos(SKY_ELEVATION);
 
-        skyForward = new Vec3d(-sinYaw * cosElevation, sinElevation, cosYaw * cosElevation);
-        skyRight = new Vec3d(-cosYaw, 0.0, -sinYaw);
-        skyUp = new Vec3d(sinYaw * sinElevation, cosElevation, -cosYaw * sinElevation);
+        Vec3d forward = new Vec3d(-sinYaw, 0.0, cosYaw).normalize();
+        patchRight = new Vec3d(-cosYaw, 0.0, -sinYaw).normalize();
+        patchNormal = forward.negate();
+
+        // World coordinates are captured once, not recalculated from the camera each frame.
+        patchCenterWorld = camera.getPos()
+                .add(forward.multiply(PATCH_DISTANCE))
+                .add(0.0, PATCH_HEIGHT_ABOVE_EYES, 0.0);
     }
 
     private static void requestFrame(int frameIndex) {
@@ -443,8 +453,25 @@ public final class EasterEggRenderer {
         texture.upload();
     }
 
-    private static void renderSkyPatch(WorldRenderContext context, int alpha) {
-        if (skyForward == null || skyRight == null || skyUp == null) return;
+    /**
+     * Draw one camera-relative quad at the stored world position.
+     * UV v=0 is the top edge of the GIF, so the decoded frame is not vertically flipped.
+     */
+    private static void renderFlatPatch(WorldRenderContext context, MinecraftClient client, int alpha) {
+        if (patchCenterWorld == null || patchRight == null || patchNormal == null) return;
+
+        Vec3d cameraPosition = client.gameRenderer.getCamera().getPos();
+        Vec3d center = patchCenterWorld.subtract(cameraPosition);
+        Vec3d halfRight = patchRight.multiply(PATCH_WIDTH_BLOCKS * 0.5);
+        double aspect = frameWidth > 0 && frameHeight > 0
+                ? frameHeight / (double) frameWidth : 1.0;
+        double height = PATCH_WIDTH_BLOCKS * aspect;
+        Vec3d halfUp = new Vec3d(0.0, height * 0.5, 0.0);
+
+        Vec3d bottomLeft = center.subtract(halfRight).subtract(halfUp);
+        Vec3d bottomRight = center.add(halfRight).subtract(halfUp);
+        Vec3d topRight = center.add(halfRight).add(halfUp);
+        Vec3d topLeft = center.subtract(halfRight).add(halfUp);
 
         MatrixStack matrices = context.matrices();
         matrices.push();
@@ -452,46 +479,21 @@ public final class EasterEggRenderer {
         VertexConsumer vertices = context.consumers()
                 .getBuffer(RenderLayers.entityTranslucent(TEXTURE_ID));
 
-        for (int row = 0; row < PATCH_ROWS; row++) {
-            double v0 = row / (double) PATCH_ROWS;
-            double v1 = (row + 1) / (double) PATCH_ROWS;
-            for (int column = 0; column < PATCH_COLUMNS; column++) {
-                double u0 = column / (double) PATCH_COLUMNS;
-                double u1 = (column + 1) / (double) PATCH_COLUMNS;
-
-                vertex(vertices, matrix, skyPoint(u0, v0), (float) u0, (float) (1.0 - v0), alpha);
-                vertex(vertices, matrix, skyPoint(u1, v0), (float) u1, (float) (1.0 - v0), alpha);
-                vertex(vertices, matrix, skyPoint(u1, v1), (float) u1, (float) (1.0 - v1), alpha);
-                vertex(vertices, matrix, skyPoint(u0, v1), (float) u0, (float) (1.0 - v1), alpha);
-            }
-        }
+        // Winding order makes the visible side face back toward the point where it was placed.
+        vertex(vertices, matrix, bottomLeft, 0.0f, 1.0f, alpha);
+        vertex(vertices, matrix, bottomRight, 1.0f, 1.0f, alpha);
+        vertex(vertices, matrix, topRight, 1.0f, 0.0f, alpha);
+        vertex(vertices, matrix, topLeft, 0.0f, 0.0f, alpha);
         matrices.pop();
     }
 
-    private static SkyVertex skyPoint(double u, double v) {
-        double longitude = (u - 0.5) * PATCH_WIDTH;
-        double latitude = (0.5 - v) * PATCH_HEIGHT;
-        double forward = Math.cos(longitude) * Math.cos(latitude);
-        double right = Math.sin(longitude) * Math.cos(latitude);
-        double up = Math.sin(latitude);
-
-        double x = skyForward.x * forward + skyRight.x * right + skyUp.x * up;
-        double y = skyForward.y * forward + skyRight.y * right + skyUp.y * up;
-        double z = skyForward.z * forward + skyRight.z * right + skyUp.z * up;
-        Vec3d position = new Vec3d(x * SKY_RADIUS, y * SKY_RADIUS, z * SKY_RADIUS);
-        return new SkyVertex(position, -x, -y, -z);
-    }
-
-    private static void vertex(VertexConsumer vertices, Matrix4f matrix, SkyVertex point,
+    private static void vertex(VertexConsumer vertices, Matrix4f matrix, Vec3d position,
                                float u, float v, int alpha) {
-        Vec3d position = point.position();
         vertices.vertex(matrix, (float) position.x, (float) position.y, (float) position.z)
                 .color(255, 255, 255, alpha)
                 .texture(u, v)
                 .overlay(OverlayTexture.DEFAULT_UV)
                 .light(LightmapTextureManager.MAX_LIGHT_COORDINATE)
-                .normal((float) point.nx(), (float) point.ny(), (float) point.nz());
+                .normal((float) patchNormal.x, (float) patchNormal.y, (float) patchNormal.z);
     }
-
-    private record SkyVertex(Vec3d position, double nx, double ny, double nz) {}
 }
