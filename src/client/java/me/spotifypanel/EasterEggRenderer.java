@@ -62,6 +62,7 @@ public final class EasterEggRenderer {
     private static GifLoadState gifLoadState = GifLoadState.NOT_REQUESTED;
     private static long loadGeneration;
     private static String activeTargetTrackUri = "";
+    private static String releasedAtEndTrackUri = "";
     private static NativeImageBackedTexture texture;
     private static int uploadedFrame = -1;
 
@@ -96,10 +97,26 @@ public final class EasterEggRenderer {
         if (!nextTrackUri.equals(activeTargetTrackUri)) {
             releaseGif(client);
             activeTargetTrackUri = nextTrackUri;
+            releasedAtEndTrackUri = "";
         }
 
-        if (nextTrackUri.isEmpty() || snapshot == null || !snapshot.playing()
-                || gifLoadState != GifLoadState.NOT_REQUESTED) {
+        if (nextTrackUri.isEmpty() || snapshot == null) {
+            return;
+        }
+
+        if (!snapshot.playing()) {
+            long durationMs = snapshot.track().durationMs();
+            if (durationMs > 0 && snapshot.currentProgress() >= durationMs - 1_000L
+                    && !nextTrackUri.equals(releasedAtEndTrackUri)) {
+                // Spotify can keep the ended track selected with playing=false.
+                releaseGif(client);
+                releasedAtEndTrackUri = nextTrackUri;
+            }
+            return;
+        }
+
+        releasedAtEndTrackUri = "";
+        if (gifLoadState != GifLoadState.NOT_REQUESTED) {
             return;
         }
 
