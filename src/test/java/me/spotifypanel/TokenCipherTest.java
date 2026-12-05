@@ -35,7 +35,10 @@ final class TokenCipherTest {
     @Test
     void rejectsTamperedCiphertext() throws Exception {
         String encrypted = TokenCipher.encrypt("refresh-token", tempDir);
-        String tampered = encrypted.substring(0, encrypted.length() - 2) + "AA";
+        int payloadStart = "enc:v1:".length();
+        char replacement = encrypted.charAt(payloadStart) == 'A' ? 'B' : 'A';
+        String tampered = encrypted.substring(0, payloadStart) + replacement
+                + encrypted.substring(payloadStart + 1);
 
         assertThrows(IOException.class, () -> TokenCipher.decrypt(tampered, tempDir));
     }
