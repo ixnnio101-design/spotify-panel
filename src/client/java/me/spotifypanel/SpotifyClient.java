@@ -772,26 +772,36 @@ public final class SpotifyClient {
             itemCacheLru.put(key, Boolean.TRUE);
             if (refreshTimestamp) itemsTime.put(key, System.currentTimeMillis());
 
-            while (cachedItemRecords > MAX_CACHED_ITEM_RECORDS && !itemCacheLru.isEmpty()) {
-                Iterator<String> iterator = itemCacheLru.keySet().iterator();
-                String oldestKey = null;
-                while (iterator.hasNext()) {
-                    String candidate = iterator.next();
-                    // Protect in-flight and visible collections as well as core library sections.
-                    if (!isPinnedItemCacheKey(candidate)) {
-                        oldestKey = candidate;
-                        iterator.remove();
-                        break;
-                    }
+            trimItemCacheLocked();
+        }
+    }
+
+    private void trimItemCache() {
+        synchronized (itemCacheLock) {
+            trimItemCacheLocked();
+        }
+    }
+
+    private void trimItemCacheLocked() {
+        while (cachedItemRecords > MAX_CACHED_ITEM_RECORDS && !itemCacheLru.isEmpty()) {
+            Iterator<String> iterator = itemCacheLru.keySet().iterator();
+            String oldestKey = null;
+            while (iterator.hasNext()) {
+                String candidate = iterator.next();
+                // Protect in-flight and visible collections as well as core library sections.
+                if (!isPinnedItemCacheKey(candidate)) {
+                    oldestKey = candidate;
+                    iterator.remove();
+                    break;
                 }
-                if (oldestKey == null) break;
-                List<Item> removed = items.remove(oldestKey);
-                if (removed != null) {
-                    cachedItemRecords -= Math.max(1, removed.size());
-                    itemsTime.remove(oldestKey);
-                    itemErrors.remove(oldestKey);
-                    loadedPlaylistSnapshotIds.remove(oldestKey);
-                }
+            }
+            if (oldestKey == null) break;
+            List<Item> removed = items.remove(oldestKey);
+            if (removed != null) {
+                cachedItemRecords -= Math.max(1, removed.size());
+                itemsTime.remove(oldestKey);
+                itemErrors.remove(oldestKey);
+                loadedPlaylistSnapshotIds.remove(oldestKey);
             }
         }
     }
