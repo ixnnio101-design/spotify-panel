@@ -15,6 +15,8 @@ import javax.xml.XMLConstants;
 import javax.xml.parsers.DocumentBuilderFactory;
 import java.io.StringReader;
 import java.net.URI;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.text.Normalizer;
@@ -785,6 +787,10 @@ final class SpotifyLyricsProviders {
 
     private static boolean sameTrackArtist(String expected, String actual) {
         return SpotifyTrackMatcher.samePrimaryArtist(expected, actual);
+    }
+
+    private static String encodeQuery(String value) {
+        return URLEncoder.encode(value == null ? "" : value, StandardCharsets.UTF_8);
     }
 
     private static String str(JsonObject object, String key) {
