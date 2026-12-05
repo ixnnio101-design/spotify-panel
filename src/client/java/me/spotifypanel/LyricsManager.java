@@ -5,6 +5,7 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import java.io.StringReader;
 import java.net.URI;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
@@ -22,13 +23,19 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Predicate;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import javax.xml.XMLConstants;
+import javax.xml.parsers.DocumentBuilderFactory;
+import org.w3c.dom.Element;
+import org.w3c.dom.NodeList;
+import org.xml.sax.InputSource;
 import static me.spotifypanel.SpotifyClient.*;
 import static me.spotifypanel.SpotifyData.*;
 
 /** Owns lyrics providers, lookup lifecycle, matching, and bounded RAM cache. */
 public final class LyricsManager {
  private static final Logger LOG=LoggerFactory.getLogger("spotifypanel");
-
     /** Команды управления идут строго по очереди, чтобы громкость/перемотка не приходили в перепутанном порядке. */
     /** One coordinator, four providers, and a single end-to-end search deadline. */
     private static final long LYRICS_MAX_SEARCH_MS = 8_000L;
@@ -61,9 +68,7 @@ public final class LyricsManager {
     private volatile long betterLyricsCooldownUntilMs;
 
 
-
  private volatile Predicate<String> currentTrackChecker=ignored->false;
-
     private static long estimateLyricsWeight(Lyrics value) {
         long weight = 128L;
         weight += (long) value.trackUri().length() * 2L;
@@ -83,7 +88,7 @@ public final class LyricsManager {
     }
 
 
-
+ private boolean isLyricsTrackCurrent(String uri){return currentTrackChecker.test(uri);}
     public void clearCurrentLyrics() {
         lyricsRequestSequence.incrementAndGet();
         Future<?> previous = lyricsFuture;
@@ -1000,7 +1005,6 @@ public final class LyricsManager {
     private static String encodeQuery(String value) {
         return URLEncoder.encode(value == null ? "" : value, java.nio.charset.StandardCharsets.UTF_8);
     }
-
 
 
  public void setCurrentTrackChecker(Predicate<String> checker){currentTrackChecker=checker==null?ignored->false:checker;}

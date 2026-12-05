@@ -31,8 +31,11 @@ public final class PlaybackController {
  private final LibraryManager libraryManager;
  private final LyricsManager lyricsManager;
  private final ExecutorService ctl=Executors.newSingleThreadExecutor(task->{Thread t=new Thread(task,"spotifypanel-ctl");t.setDaemon(true);return t;});
- private record LikedPlayback(List<Item> items,int index,long sessionId){}
-
+    private final ExecutorService ctl = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "spotifypanel-ctl");
+        t.setDaemon(true);
+        return t;
+    });
     private final Object pollLock = new Object();
     // Serializes playback-intent changes with commits from /me/player responses.
     private final Object playbackStateLock = new Object();
@@ -53,6 +56,11 @@ public final class PlaybackController {
 
     private volatile Snapshot snapshot = Snapshot.of(Status.LOGGED_OUT);
 
+    private volatile Snapshot snapshot = Snapshot.of(Status.LOGGED_OUT);
+
+    private record LikedPlayback(List<Item> items, int index, long sessionId) {}
+    private volatile LikedPlayback likedPlayback;
+    private final AtomicLong likedSessionSequence = new AtomicLong();
     // Liked Songs uses Spotify album-context playback for compatibility. Advance the
     // favorites queue before the album can continue, but never override a manual track
     // selection made directly in Spotify: verify the live player immediately first.
@@ -70,339 +78,12 @@ public final class PlaybackController {
     private volatile long optimisticTrackUntilMs = 0;
     private volatile long optimisticTrackSetAtMs = 0;
 
-    public String optimisticTrackUri() {
-        return System.currentTimeMillis() < optimisticTrackUntilMs ? optimisticTrackUri : "";
-    }
-
-    private boolean isAwaitingOptimisticTrack() {
-        return !optimisticTrackUri.isEmpty()
-                && System.currentTimeMillis() < optimisticTrackUntilMs;
-    }
-
-    private void setOptimisticTrack(Item item) {
-        // Only track/episode rows identify a playable item. Artist rows contain album URIs,
-        // whose now-playing item is the first track rather than the album itself.
-        String uri = item == null ? "" : item.uri();
-        boolean playableItem = uri.startsWith("spotify:track:") || uri.startsWith("spotify:episode:");
-        optimisticTrackSetAtMs = System.currentTimeMillis();
-        if (!playableItem) {
-            clearOptimisticTrack();
-            return;
-        }
-        Track selected = new Track(item.title(), item.artists(), item.coverUrl(),
-                item.durationMs(), uri, item.albumName(), item.isrc());
-        optimisticTrack = selected;
-        optimisticTrackUri = uri;
-        optimisticTrackUntilMs = optimisticTrackSetAtMs + 5_000L;
-
-        // Start fetching as soon as the user selects a track instead of waiting for
-        // the next /me/player poll to confirm the new URI. The optimistic selection
-        // is used as a temporary validity guard until Spotify confirms playback.
-        if (uri.startsWith("spotify:track:")) {
-            requestLyricsForTrack(selected);
-        } else {
-            // Episodes do not have track lyrics; do not leave the previous song's
-            // lyrics visible beside the newly selected episode.
-            clearCurrentLyrics();
-        }
-    }
-
-    private void clearOptimisticTrack() {
-        Track pending = optimisticTrack;
-        optimisticTrack = null;
-        optimisticTrackUri = "";
-        optimisticTrackUntilMs = 0L;
-        if (pending != null && pending.uri().equals(lyricsRequestedUri)) {
-            Track actual = snapshot.track();
-            if (actual == null || !pending.uri().equals(actual.uri())) {
-                // The optimistic play request failed or was abandoned. Cancel its
-                // in-flight search without deleting any successfully cached lyrics.
-                clearCurrentLyrics();
-            }
-        }
-    }
-
-    private void cancelLikedAdvanceTask() {
-        synchronized (likedAdvanceLock) {
-            cancelLikedAdvanceTaskLocked();
-        }
-    }
-
-    private void cancelLikedAdvanceTaskLocked() {
-        if (likedAdvanceTask != null) likedAdvanceTask.cancel(false);
-        likedAdvanceTask = null;
-        scheduledLikedQueue = null;
-        scheduledLikedUri = "";
-        scheduledLikedAtMs = 0;
-    }
-
-    private long endLikedSession() {
-        long sessionId = likedSessionSequence.incrementAndGet();
-        synchronized (likedAdvanceLock) {
-            likedPlayback = null;
-            cancelLikedAdvanceTaskLocked();
-        }
-        return sessionId;
-    }
-
-    private void endLikedSession(LikedPlayback expected) {
-        synchronized (likedAdvanceLock) {
-            if (expected == null || likedPlayback != expected) return;
-            likedSessionSequence.incrementAndGet();
-            likedPlayback = null;
-            cancelLikedAdvanceTaskLocked();
-        }
-    }
-
-    private boolean setLikedPlayback(LikedPlayback queue, long sessionId, long intentId) {
-        synchronized (likedAdvanceLock) {
-            if (sessionId != likedSessionSequence.get() || !isPlaybackIntentCurrent(intentId)) return false;
-            likedPlayback = queue;
-            cancelLikedAdvanceTaskLocked();
-            return true;
-        }
-    }
-
-    private boolean endLikedSession(long intentId) {
-        synchronized (likedAdvanceLock) {
-            if (!isPlaybackIntentCurrent(intentId)) return false;
-            likedSessionSequence.incrementAndGet();
-            likedPlayback = null;
-            cancelLikedAdvanceTaskLocked();
-            return true;
-        }
-    }
-
-    /**
-     * Schedule the next favorite slightly before the current album-context track ends.
-     * The callback validates the live player state before issuing a new album-context
-     * play command, so paused tracks and seeks do not advance the queue incorrectly.
-     */
-    private void scheduleLikedAdvance(Snapshot state) {
-        LikedPlayback queue = likedPlayback;
-        if (queue == null || queue.sessionId() != likedSessionSequence.get()
-                || queue.items() == null || queue.items().isEmpty()
-                || queue.index() < 0 || queue.index() >= queue.items().size()
-                || state == null || state.status() != Status.ACTIVE || !state.playing()
-                || state.track() == null || state.track().durationMs() <= 0
-                || "track".equals(state.repeat())) {
-            cancelLikedAdvanceTask();
-            return;
-        }
-
-        String expectedUri = queue.items().get(queue.index()).uri();
-        if (expectedUri == null || expectedUri.isEmpty() || !expectedUri.equals(state.track().uri())) {
-            cancelLikedAdvanceTask();
-            return;
-        }
-
-        long remainingMs = Math.max(0L, state.track().durationMs() - state.currentProgress());
-        long delayMs = Math.max(75L, remainingMs - LIKED_ADVANCE_LEAD_MS);
-        long fireAtMs = System.currentTimeMillis() + delayMs;
-
-        synchronized (likedAdvanceLock) {
-            if (likedPlayback != queue) return;
-            if (scheduledLikedQueue == queue && expectedUri.equals(scheduledLikedUri)
-                    && likedAdvanceTask != null && !likedAdvanceTask.isDone()
-                    && Math.abs(fireAtMs - scheduledLikedAtMs) < 2_500L) {
-                return;
-            }
-            cancelLikedAdvanceTaskLocked();
-            scheduledLikedQueue = queue;
-            scheduledLikedUri = expectedUri;
-            scheduledLikedAtMs = fireAtMs;
-            likedAdvanceTask = exec.schedule(() -> runLikedAdvance(queue, expectedUri),
-                    delayMs, TimeUnit.MILLISECONDS);
-        }
-    }
-
-    private void runLikedAdvance(LikedPlayback queue, String expectedUri) {
-        synchronized (likedAdvanceLock) {
-            if (scheduledLikedQueue != queue || !expectedUri.equals(scheduledLikedUri)) return;
-            cancelLikedAdvanceTaskLocked();
-        }
-        if (likedPlayback != queue || queue.sessionId() != likedSessionSequence.get()) return;
-
-        // The cached snapshot can be up to two seconds old. Query Spotify directly
-        // before issuing an automatic command so a song manually started in Spotify
-        // Desktop is never replaced by the old Liked Songs queue.
-        try {
-            HttpResponse<String> response = spotifyApi.send("GET", "/me/player", null);
-            if (response.statusCode() == 204) {
-                endLikedSession(queue);
-                return;
-            }
-            if (response.statusCode() != 200) {
-                // A rate limit or transient API failure must not trigger a blind play.
-                if (response.statusCode() == 429) {
-                    String message = spotifyApi.messageFor429(response.body());
-                    synchronized (playbackStateLock) {
-                        Snapshot current = snapshot;
-                        if (current.status() == Status.ACTIVE) {
-                            snapshot = new Snapshot(current.status(), current.playing(), current.track(),
-                                    current.progressMs(), current.fetchedAtMs(), current.device(), current.volume(),
-                                    current.shuffle(), current.repeat(), message);
-                        } else {
-                            snapshot = Snapshot.error(message);
-                        }
-                    }
-                    SpotifyPanelMod.say(message);
-                }
-                endLikedSession(queue);
-                return;
-            }
-
-            JsonObject root = JsonParser.parseString(response.body()).getAsJsonObject();
-            JsonElement liveItem = root.get("item");
-            if (liveItem == null || !liveItem.isJsonObject()) {
-                endLikedSession(queue);
-                return;
-            }
-            JsonObject track = liveItem.getAsJsonObject();
-            String liveUri = str(track, "uri");
-            String repeat = str(root, "repeat_state");
-            if (repeat.isEmpty()) repeat = "off";
-            if (!expectedUri.equals(liveUri)) {
-                // A natural album-context transition can win the race against our
-                // pre-end timer. Only recover when the previous snapshot proves that
-                // the expected favorite had reached its end; otherwise this is an
-                // external Spotify selection and the favorites queue must stand down.
-                Snapshot previous = snapshot;
-                if (wasAtNaturalTrackEnd(previous, expectedUri)) {
-                    handleNaturalLikedTrackChange(queue, liveUri, repeat);
-                } else {
-                    endLikedSession(queue);
-                }
-                return;
-            }
-            if (!bool(root, "is_playing")) return;
-
-            long duration = lng(track, "duration_ms");
-            long progress = lng(root, "progress_ms");
-            long remainingMs = Math.max(0L, duration - progress);
-            if ("track".equals(repeat)) return;
-
-            if (remainingMs > LIKED_ADVANCE_RECHECK_MS) {
-                // For example, the user sought backwards after the timer was scheduled.
-                String device = root.has("device") && root.get("device").isJsonObject()
-                        ? str(root.getAsJsonObject("device"), "name") : "";
-                int volume = root.has("device") && root.get("device").isJsonObject()
-                        ? (int) lng(root.getAsJsonObject("device"), "volume_percent") : 0;
-                Snapshot verified = new Snapshot(Status.ACTIVE, true,
-                        new Track(str(track, "name"), artistsOf(track), "", duration, liveUri,
-                                track.has("album") && track.get("album").isJsonObject()
-                                        ? str(track.getAsJsonObject("album"), "name") : "",
-                                isrcOf(track)),
-                        progress, System.currentTimeMillis(), device, volume,
-                        bool(root, "shuffle_state"), repeat, "");
-                scheduleLikedAdvance(verified);
-                return;
-            }
-            advanceLikedQueue(queue, repeat);
-        } catch (Exception e) {
-            // On network failure prefer ending this queue over risking an override of
-            // a manual Spotify selection that the client could not verify.
-            LOG.debug("Liked Songs auto-advance verification failed", e);
-            endLikedSession(queue);
-        }
-    }
-
-    /** True only when the previous favorite was effectively at its natural end. */
-    private boolean wasAtNaturalTrackEnd(Snapshot previous, String expectedUri) {
-        if (previous == null || !previous.playing() || previous.track() == null
-                || previous.track().durationMs() <= 0 || expectedUri == null
-                || !expectedUri.equals(previous.track().uri())) return false;
-        // Polling runs every two seconds. A 2.5s window covers the last poll before
-        // Spotify's own album-context transition without treating normal track picks
-        // as end-of-track events in the usual case.
-        return previous.currentProgress() >= Math.max(0L, previous.track().durationMs() - 2_500L);
-    }
-
-    /** Keep the favorites queue when Spotify naturally advances its album context. */
-    private void handleNaturalLikedTrackChange(LikedPlayback queue, String liveUri, String repeat) {
-        if (queue == null || likedPlayback != queue || queue.sessionId() != likedSessionSequence.get()) return;
-        int nextIndex = queue.index() + 1;
-        if (nextIndex < queue.items().size()) {
-            String nextUri = queue.items().get(nextIndex).uri();
-            if (nextUri != null && nextUri.equals(liveUri)) {
-                // Spotify happened to choose exactly the next favorite. Adopt that
-                // position instead of sending a redundant play command.
-                synchronized (likedAdvanceLock) {
-                    if (likedPlayback == queue && queue.sessionId() == likedSessionSequence.get()) {
-                        likedPlayback = new LikedPlayback(queue.items(), nextIndex, queue.sessionId());
-                        cancelLikedAdvanceTaskLocked();
-                    }
-                }
-            } else {
-                // Spotify continued to another album track; correct it to the next
-                // favorite, but only because the previous favorite naturally ended.
-                playLikedItem(queue, nextIndex, ignored -> {});
-            }
-        } else if ("context".equals(repeat)) {
-            playLikedItem(queue, 0, ignored -> {});
-        } else {
-            pauseLikedQueue(queue, ignored -> {});
-        }
-    }
-
-    /** Manual Spotify track changes end the temporary queue; natural endings do not. */
-    private void releaseLikedQueueOnExternalTrackChange(Snapshot previous, Snapshot current) {
-        LikedPlayback queue = likedPlayback;
-        if (queue == null || queue.sessionId() != likedSessionSequence.get()
-                || previous == null || current == null || previous.track() == null || current.track() == null
-                || queue.index() < 0 || queue.index() >= queue.items().size()) return;
-
-        String expectedUri = queue.items().get(queue.index()).uri();
-        if (expectedUri.equals(current.track().uri())) return; // the panel's requested next favorite started
-        if (System.currentTimeMillis() < optimisticTrackUntilMs
-                && expectedUri.equals(optimisticTrackUri)) return; // our play command is still pending
-        if (wasAtNaturalTrackEnd(previous, expectedUri)) {
-            handleNaturalLikedTrackChange(queue, current.track().uri(), current.repeat());
-            return;
-        }
-        endLikedSession(queue); // manual/external Spotify selection: relinquish control
-    }
-
-    private void pauseLikedQueue(LikedPlayback queue, Consumer<String> err) {
-        long intentId;
-        synchronized (likedAdvanceLock) {
-            if (queue == null || likedPlayback != queue || queue.sessionId() != likedSessionSequence.get()) return;
-            intentId = beginPlaybackIntent();
-            cancelLikedAdvanceTaskLocked();
-        }
-        schedulePlaybackControl(intentId, "PUT", "/me/player/pause", null, err);
-    }
-
-    private void advanceLikedQueue(LikedPlayback queue, String repeat) {
-        if (queue == null || likedPlayback != queue || queue.sessionId() != likedSessionSequence.get()
-                || queue.items().isEmpty()) return;
-        if ("track".equals(repeat)) return;
-        int nextIndex = queue.index() + 1;
-        if (nextIndex < queue.items().size()) {
-            playLikedItem(queue, nextIndex, ignored -> {});
-        } else if ("context".equals(repeat)) {
-            playLikedItem(queue, 0, ignored -> {});
-        } else {
-            // Do not let Spotify continue into the remainder of the current album
-            // after the final saved track. Guard the pause like a track selection so
-            // a newer user choice cannot be paused by a stale end-of-queue callback.
-            pauseLikedQueue(queue, ignored -> {});
-        }
-    }
-
-
 
  public PlaybackController(SpotifyAuth auth,SpotifyApi spotifyApi,ScheduledExecutorService exec,LibraryManager libraryManager,LyricsManager lyricsManager){
   this.auth=auth;this.spotifyApi=spotifyApi;this.exec=exec;this.libraryManager=libraryManager;this.lyricsManager=lyricsManager;
  }
  public void start(){exec.scheduleWithFixedDelay(this::poll,1,2,TimeUnit.SECONDS);}
- boolean isLyricsTrackCurrent(String uri){
-  Snapshot actual=snapshot;
-  if(actual.track()!=null&&uri.equals(actual.track().uri()))return true;
-  Track pending=optimisticTrack;
-  return pending!=null&&uri.equals(pending.uri())&&System.currentTimeMillis()<optimisticTrackUntilMs;
- }
-
+ boolean isLyricsTrackCurrent(String uri){Snapshot actual=snapshot;if(actual.track()!=null&&uri.equals(actual.track().uri()))return true;Track pending=optimisticTrack;return pending!=null&&uri.equals(pending.uri())&&System.currentTimeMillis()<optimisticTrackUntilMs;}
     public Snapshot snapshot() {
         Snapshot actual = snapshot;
         Track selected = optimisticTrack;
@@ -417,7 +98,6 @@ public final class PlaybackController {
         return new Snapshot(Status.ACTIVE, true, selected, 0L, optimisticTrackSetAtMs,
                 actual.device(), actual.volume(), actual.shuffle(), actual.repeat(), "");
     }
-
     public String optimisticTrackUri() {
         return System.currentTimeMillis() < optimisticTrackUntilMs ? optimisticTrackUri : "";
     }
@@ -1384,6 +1064,5 @@ public final class PlaybackController {
             return false;
         }
     }
-
 
 }

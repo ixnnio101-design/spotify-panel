@@ -10,16 +10,11 @@ final class SpotifyData {
  private static final int RAW_SIZE=256;
  private SpotifyData(){}
  static String encodeQuery(String value){return URLEncoder.encode(value==null?"":value,StandardCharsets.UTF_8);}
- static String isrcOf(JsonObject item){
-  if(item==null||!item.has("external_ids")||!item.get("external_ids").isJsonObject())return "";
-  return str(item.getAsJsonObject("external_ids"),"isrc").trim();
- }
+ static String isrcOf(JsonObject item){if(item==null||!item.has("external_ids")||!item.get("external_ids").isJsonObject())return "";return str(item.getAsJsonObject("external_ids"),"isrc").trim();}
  static String artistsOf(JsonObject item){
   StringBuilder artists=new StringBuilder();
   if(item.has("artists")&&item.get("artists").isJsonArray()){
-   for(JsonElement artist:item.getAsJsonArray("artists")){
-    if(!artist.isJsonObject())continue;if(artists.length()>0)artists.append(", ");artists.append(str(artist.getAsJsonObject(),"name"));
-   }
+   for(JsonElement artist:item.getAsJsonArray("artists")){if(!artist.isJsonObject())continue;if(artists.length()>0)artists.append(", ");artists.append(str(artist.getAsJsonObject(),"name"));}
   }else if(item.has("show")&&item.get("show").isJsonObject())artists.append(str(item.getAsJsonObject("show"),"name"));
   return artists.toString();
  }
@@ -38,10 +33,7 @@ final class SpotifyData {
  static boolean bool(JsonObject object,String key){JsonElement el=object.get(key);return el!=null&&!el.isJsonNull()&&el.getAsBoolean();}
  static Item parseTrackItem(JsonObject item){
   String uri=str(item,"uri");if(uri.isEmpty())return null;String albumUri="";
-  if(item.has("album")&&item.get("album").isJsonObject()){
-   JsonObject album=item.getAsJsonObject("album");albumUri=str(album,"uri");
-   if(albumUri.isEmpty()){String id=str(album,"id");if(!id.isEmpty())albumUri="spotify:album:"+id;}
-  }
+  if(item.has("album")&&item.get("album").isJsonObject()){JsonObject album=item.getAsJsonObject("album");albumUri=str(album,"uri");if(albumUri.isEmpty()){String id=str(album,"id");if(!id.isEmpty())albumUri="spotify:album:"+id;}}
   String cover="",albumName="";
   if(item.has("album")&&item.get("album").isJsonObject()){JsonObject album=item.getAsJsonObject("album");cover=bestImage(album);albumName=str(album,"name");}
   return new Item(str(item,"name"),artistsOf(item),lng(item,"duration_ms"),uri,albumUri,cover,albumName,isrcOf(item));

@@ -118,7 +118,6 @@ public final class SpotifyClient {
             return new Snapshot(status, playing, track, progressMs, fetchedAtMs, device, volume, shuffle, mode, error);
         }
     }
- private final SpotifyAuth auth;
  private final SpotifyApi spotifyApi;
  private final CacheManager cacheManager;
  private final ScheduledExecutorService exec;
@@ -127,8 +126,7 @@ public final class SpotifyClient {
  private final LibraryManager libraryManager;
  private final PlaybackController playbackController;
  public SpotifyClient(SpotifyAuth auth,CacheManager cacheManager){
-  this.auth=auth;this.spotifyApi=new SpotifyApi(auth);this.cacheManager=cacheManager;
-  this.exec=Executors.newScheduledThreadPool(4,task->{Thread t=new Thread(task,"spotifypanel");t.setDaemon(true);return t;});
+  this.spotifyApi=new SpotifyApi(auth);this.cacheManager=cacheManager;this.exec=Executors.newScheduledThreadPool(4,task->{Thread t=new Thread(task,"spotifypanel");t.setDaemon(true);return t;});
   this.lyricsManager=new LyricsManager();this.artworkManager=new ArtworkManager(cacheManager);
   this.libraryManager=new LibraryManager(auth,spotifyApi,exec);
   this.playbackController=new PlaybackController(auth,spotifyApi,exec,libraryManager,lyricsManager);
@@ -143,10 +141,7 @@ public final class SpotifyClient {
  public String optimisticTrackUri(){return playbackController.optimisticTrackUri();}
  public Lyrics lyrics(){return lyricsManager.lyrics();}
  public void clearRamCaches(){artworkManager.clearRamCache();lyricsManager.clearRamCache();libraryManager.clearRamCaches();spotifyApi.clearLibraryCache();}
- public String ramCacheSummary(){
-  return artworkManager.ramCacheSummary()+"; тексты: "+lyricsManager.cachedTrackCount()+"/"+lyricsManager.maxCachedTracks()
-   +" треков ("+String.format(java.util.Locale.ROOT,"%.2f МБ",lyricsManager.cachedMegabytes())+" из 8 МБ); записи треков/списков: "+libraryManager.ramCacheSummary();
- }
+ public String ramCacheSummary(){return artworkManager.ramCacheSummary()+"; тексты: "+lyricsManager.cachedTrackCount()+"/"+lyricsManager.maxCachedTracks()+" треков ("+String.format(java.util.Locale.ROOT,"%.2f МБ",lyricsManager.cachedMegabytes())+" из 8 МБ); записи треков/списков: "+libraryManager.ramCacheSummary();}
  public List<Playlist> playlists(){return libraryManager.playlists();}
  public List<LibraryEntry> library(){return libraryManager.library();}
  public String playlistsError(){return libraryManager.playlistsError();}

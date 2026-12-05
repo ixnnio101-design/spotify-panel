@@ -30,22 +30,12 @@ public final class ArtworkManager {
  private final CacheManager cacheManager;
  private final ScheduledExecutorService coverExec=Executors.newScheduledThreadPool(2,task->{Thread t=new Thread(task,"spotifypanel-covers");t.setDaemon(true);return t;});
 
-    // обложки
-    // Pixel arrays are the largest RAM cache. Weighted LRU caps prevent browsing a large
-    // library from retaining every downloaded cover and every generated display size.
-    private final BoundedLruCache<String, int[]> rawCache = new BoundedLruCache<>(
-            64L * 1024L * 1024L, pixels -> (long) pixels.length * Integer.BYTES);
-    private final BoundedLruCache<String, int[]> mosaics = new BoundedLruCache<>(
-            24L * 1024L * 1024L, pixels -> (long) pixels.length * Integer.BYTES);
-    private final BoundedLruCache<String, Integer> coverAccents = new BoundedLruCache<>(
-            512L * 1024L, ignored -> 32L);
-    private final Set<String> coverLoading = ConcurrentHashMap.newKeySet();
-    // Failed artwork is retried with exponential backoff instead of being marked
-    // permanently unavailable. This handles temporary CDN/network/decode failures.
-    private final Map<String, Long> coverRetryAtMs = new ConcurrentHashMap<>();
-    private final Map<String, AtomicInteger> coverAttempts = new ConcurrentHashMap<>();
-    // Render thread drains these URLs and repaints only the visible artwork regions.
-    private final ConcurrentLinkedQueue<String> completedCoverUrls = new ConcurrentLinkedQueue<>();
+    // Artwork network I/O and decoding must not occupy the player/library scheduler.
+    private final ScheduledExecutorService coverExec = Executors.newScheduledThreadPool(2, r -> {
+        Thread t = new Thread(r, "spotifypanel-covers");
+        t.setDaemon(true);
+        return t;
+    });
 
 
 

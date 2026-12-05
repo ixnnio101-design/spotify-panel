@@ -33,7 +33,6 @@ public final class LibraryManager {
  private final SpotifyApi spotifyApi;
  private final ScheduledExecutorService exec;
  private volatile Consumer<List<Item>> likedQueueUpdater=ignored->{};
-
     // плейлисты и треки
     // playlists() оставлен для старого HUD-кода; WorldPanel использует общую library().
     private volatile List<Playlist> playlists = List.of();
@@ -61,19 +60,13 @@ public final class LibraryManager {
     private static final long CORE_LIBRARY_REFRESH_INTERVAL_MS = 120_000L;
     private static final long PLAYLIST_ITEMS_REFRESH_INTERVAL_MS = 120_000L;
     private static final long FULL_LIBRARY_REFRESH_INTERVAL_MS = 30 * 60_000L;
-    private record LikedPlayback(List<Item> items, int index, long sessionId) {}
-    private volatile LikedPlayback likedPlayback;
-    private final AtomicLong likedSessionSequence = new AtomicLong();
 
-
+ private record PageData(List<JsonObject> objects,int total){}
  public LibraryManager(SpotifyAuth auth,SpotifyApi spotifyApi,ScheduledExecutorService exec){this.auth=auth;this.spotifyApi=spotifyApi;this.exec=exec;}
  public void setLikedQueueUpdater(Consumer<List<Item>> updater){likedQueueUpdater=updater==null?ignored->{}:updater;}
  public void start(){exec.scheduleWithFixedDelay(this::refreshVisibleCoreLibrary,120,120,TimeUnit.SECONDS);}
- public void refreshIfDue(long now){
-  if(now>=nextPlaylistTry&&(library.isEmpty()||(SpotifyPanelMod.config!=null&&SpotifyPanelMod.config.visible)))tryLoadPlaylists();
- }
+ public void refreshIfDue(long now){if(now>=nextPlaylistTry&&(library.isEmpty()||(SpotifyPanelMod.config!=null&&SpotifyPanelMod.config.visible)))tryLoadPlaylists();}
  private void refreshLikedQueue(List<Item> refreshedItems){likedQueueUpdater.accept(refreshedItems);}
-
     /** Called once when the in-world panel becomes visible again. */
     public void onPanelOpened() {
         if (!auth.isLoggedIn()) return;
@@ -933,6 +926,8 @@ public final class LibraryManager {
      */
 
 
-
+ public void clearRamCaches(){
+  synchronized(itemCacheLock){itemErrors.clear();itemsTime.clear();items.clear();itemCacheLru.clear();cachedItemRecords=0;}
+ }
  public String ramCacheSummary(){return cachedItemRecordCount()+" (LRU-лимит "+MAX_CACHED_ITEM_RECORDS+"; избранное и сохранённые эпизоды закреплены)";}
 }
