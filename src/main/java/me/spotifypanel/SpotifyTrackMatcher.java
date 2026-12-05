@@ -101,8 +101,8 @@ final class SpotifyTrackMatcher {
     }
 
     private static double tokenDiceSimilarity(String first, String second) {
-        Set<String> a = new HashSet<>(Set.of(first.split(" ")));
-        Set<String> b = new HashSet<>(Set.of(second.split(" ")));
+        Set<String> a = new HashSet<>(java.util.List.of(first.split(" ")));
+        Set<String> b = new HashSet<>(java.util.List.of(second.split(" ")));
         if (a.isEmpty() || b.isEmpty()) return 0d;
         int common = 0;
         for (String token : a) if (b.contains(token)) common++;
