@@ -5,10 +5,10 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
-import me.spotifypanel.SpotifyClient.LyricLine;
-import me.spotifypanel.SpotifyClient.Lyrics;
-import me.spotifypanel.SpotifyClient.LyricsStatus;
-import me.spotifypanel.SpotifyClient.Track;
+import me.spotifypanel.integrations.spotify.SpotifyClient.LyricLine;
+import me.spotifypanel.integrations.spotify.SpotifyClient.Lyrics;
+import me.spotifypanel.integrations.spotify.SpotifyClient.LyricsStatus;
+import me.spotifypanel.integrations.spotify.SpotifyClient.Track;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
