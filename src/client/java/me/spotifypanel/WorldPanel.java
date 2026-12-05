@@ -116,6 +116,7 @@ public final class WorldPanel {
     private static SpotifyClient.Status paintedStatus;
     private static boolean paintedSearchMode;
     private static boolean paintedSearchFocused;
+    private static boolean paintedSearchSelected;
     private static boolean paintedSearchLoading;
     private static boolean paintedSearchPreparing;
     private static boolean paintedPlaying;
@@ -1033,6 +1034,7 @@ public final class WorldPanel {
         boolean modeChanged = isSearchMode != paintedSearchMode;
         boolean searchTextChanged = !searchEditor.text().equals(paintedSearchText);
         boolean searchFocusChanged = searchFocused != paintedSearchFocused;
+        boolean searchSelectionChanged = searchEditor.allSelected() != paintedSearchSelected;
         boolean searchLoadingChanged = searchLoading != paintedSearchLoading;
         boolean searchPreparing = searchDebounceAtMs > 0;
         boolean searchPreparingChanged = searchPreparing != paintedSearchPreparing;
@@ -1084,8 +1086,7 @@ public final class WorldPanel {
             lastTrackScrollPaintNs = now;
         }
 
-        if (searchTextChanged || searchFocusChanged || searchPreparingChanged
-                || (searchFocused && searchEditor.allSelected())
+        if (searchTextChanged || searchFocusChanged || searchSelectionChanged || searchPreparingChanged
                 || (searchFocused && (System.currentTimeMillis() / 500L) != paintedCaretPhase)) {
             repaintRegion(overlayTexture, searchBarRect(), WorldPanel::paintSearchBar);
             paintedCaretPhase = searchFocused ? System.currentTimeMillis() / 500L : Long.MIN_VALUE;
@@ -1300,6 +1301,7 @@ public final class WorldPanel {
         paintedSearchMode = isSearchMode;
         paintedSearchText = searchEditor.text();
         paintedSearchFocused = searchFocused;
+        paintedSearchSelected = searchEditor.allSelected();
         paintedSearchLoading = searchLoading;
         paintedSearchPreparing = searchDebounceAtMs > 0;
         paintedSearchError = searchError;
