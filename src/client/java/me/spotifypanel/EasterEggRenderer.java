@@ -305,8 +305,8 @@ public final class EasterEggRenderer {
                         Node descriptor = findChild(metadata, "ImageDescriptor");
                         int left = intAttribute(descriptor, "imageLeftPosition", 0);
                         int top = intAttribute(descriptor, "imageTopPosition", 0);
-                        int imageWidth = intAttribute(descriptor, "imageWidth", frameWidth);
-                        int imageHeight = intAttribute(descriptor, "imageHeight", frameHeight);
+                        int imageWidth = intAttribute(descriptor, "imageWidth", decodedWidth);
+                        int imageHeight = intAttribute(descriptor, "imageHeight", decodedHeight);
                         Rectangle currentRect = new Rectangle(left, top, imageWidth, imageHeight);
 
                         Node control = findChild(metadata, "GraphicControlExtension");
@@ -348,7 +348,6 @@ public final class EasterEggRenderer {
                     + exception.getMessage());
             return null;
         }
-        return null;
     }
 
     private record DecodedGif(int width, int height, short[][] frames) {}
