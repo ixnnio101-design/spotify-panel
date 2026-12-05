@@ -174,6 +174,8 @@ public final class SpotifyClient {
 
     private final SpotifyAuth auth;
     private final CacheManager cacheManager;
+    private final SpotifyApi api;
+    private final SpotifyLibraryApi libraryApi;
     private final ScheduledExecutorService exec = Executors.newScheduledThreadPool(4, r -> {
         Thread t = new Thread(r, "spotifypanel");
         t.setDaemon(true);
@@ -251,12 +253,8 @@ public final class SpotifyClient {
     private volatile long nextPlaylistTry = 0;
     private volatile long retryAfterMs = 0;
     // Shared Spotify API cooldown after HTTP 429; all background requests honor Retry-After.
-    private volatile long apiCooldownUntilMs = 0;
     private volatile int playlistFails = 0;
 
-    private synchronized void extendApiCooldown(long untilMs) {
-        apiCooldownUntilMs = Math.max(apiCooldownUntilMs, untilMs);
-    }
     private final java.util.concurrent.atomic.AtomicBoolean playlistsLoading = new java.util.concurrent.atomic.AtomicBoolean();
     private final AtomicBoolean coreLibraryLoading = new AtomicBoolean();
     private static final int MAX_CACHED_ITEM_RECORDS = 500;
@@ -271,8 +269,6 @@ public final class SpotifyClient {
     private final Map<String, CompletableFuture<List<Item>>> itemLoads = new ConcurrentHashMap<>();
     // Spotify does not push library-change events to third-party Web API clients.
     // Revalidate library GETs with ETags/Cache-Control instead of downloading unchanged pages.
-    private record CachedGet(HttpResponse<String> response, String etag, long expiresAtMs) {}
-    private final Map<String, CachedGet> libraryHttpCache = new ConcurrentHashMap<>();
     private final Map<String, String> playlistSnapshotIds = new ConcurrentHashMap<>();
     private final Map<String, String> loadedPlaylistSnapshotIds = new ConcurrentHashMap<>();
     private volatile long lastCoreLibraryRefreshAtMs;
@@ -626,6 +622,8 @@ public final class SpotifyClient {
     public SpotifyClient(SpotifyAuth auth, CacheManager cacheManager) {
         this.auth = auth;
         this.cacheManager = cacheManager;
+        this.api = new SpotifyApi(auth, delayMs -> retryAfterMs = Math.max(retryAfterMs, delayMs));
+        this.libraryApi = new SpotifyLibraryApi(api, auth);
     }
 
     public void start() {
@@ -713,7 +711,7 @@ public final class SpotifyClient {
         coverAttempts.clear();
         completedCoverUrls.clear();
         lyricsRamCache.clear();
-        libraryHttpCache.clear();
+        api.clearLibraryCache();
         synchronized (itemCacheLock) {
             itemErrors.clear();
             itemsTime.clear();
@@ -762,6 +760,12 @@ public final class SpotifyClient {
         return value == null ? List.of() : value;
     }
 
+    private boolean isPinnedItemCacheKey(String key) {
+        LibraryEntry selected = visibleSelection;
+        return ItemCachePolicy.isPinned(key, itemLoads.containsKey(key),
+                selected == null ? null : selected.key());
+    }
+
     private void cacheItems(String key, List<Item> value) {
         cacheItems(key, value, false);
     }
@@ -787,8 +791,7 @@ public final class SpotifyClient {
                     String candidate = iterator.next();
                     // Favorites and saved episodes are core library sections. Keep them
                     // available even when their combined size is above the soft LRU cap.
-                    if (!"saved_tracks:liked".equals(candidate)
-                            && !"saved_episodes:episodes".equals(candidate)) {
+                    if (!isPinnedItemCacheKey(candidate)) {
                         oldestKey = candidate;
                         iterator.remove();
                         break;
@@ -866,85 +869,7 @@ public final class SpotifyClient {
     // ------------------------------------------------------------- HTTP
 
     private HttpResponse<String> send(String method, String path, String jsonBody) throws Exception {
-        long remainingCooldown = apiCooldownUntilMs - System.currentTimeMillis();
-        if (remainingCooldown > 0) {
-            throw new IOException("Spotify временно ограничил запросы. Повтори через "
-                    + Math.max(1, (remainingCooldown + 999) / 1000) + " сек.");
-        }
-
-        String cacheKey = method.toUpperCase(java.util.Locale.ROOT) + " " + path;
-        boolean cacheableGet = "GET".equalsIgnoreCase(method) && isLibraryCacheablePath(path);
-        long now = System.currentTimeMillis();
-        CachedGet cached = cacheableGet ? libraryHttpCache.get(cacheKey) : null;
-        if (cached != null && now < cached.expiresAtMs()) {
-            return cached.response();
-        }
-
-        HttpRequest.Builder b = HttpRequest.newBuilder(URI.create("https://api.spotify.com/v1" + path))
-                .header("Authorization", "Bearer " + auth.accessToken())
-                .timeout(Duration.ofSeconds(10));
-        if (cacheableGet && cached != null && !cached.etag().isEmpty()) {
-            b.header("If-None-Match", cached.etag());
-        }
-        if (jsonBody == null) {
-            b.method(method, HttpRequest.BodyPublishers.noBody());
-        } else {
-            b.header("Content-Type", "application/json").method(method, HttpRequest.BodyPublishers.ofString(jsonBody));
-        }
-        HttpResponse<String> response = Net.http().send(b.build(), HttpResponse.BodyHandlers.ofString());
-        if (response.statusCode() == 429) {
-            long delayMs = Net.retryAfterDelayMillis(
-                    response.headers().firstValue("Retry-After").orElse(""), 5_000L, 5 * 60_000L);
-            extendApiCooldown(System.currentTimeMillis() + Math.max(1_000L, delayMs));
-        }
-
-        if (cacheableGet && response.statusCode() == 304 && cached != null) {
-            long expiresAt = cacheExpiry(response.headers(), System.currentTimeMillis());
-            if (isNoStore(response.headers())) {
-                libraryHttpCache.remove(cacheKey);
-            } else {
-                libraryHttpCache.put(cacheKey, new CachedGet(cached.response(), cached.etag(), expiresAt));
-            }
-            // Callers receive the original successful response/body transparently.
-            return cached.response();
-        }
-        if (cacheableGet && response.statusCode() == 200) {
-            String etag = response.headers().firstValue("ETag").orElse("");
-            long expiresAt = cacheExpiry(response.headers(), System.currentTimeMillis());
-            if (!isNoStore(response.headers()) && (!etag.isEmpty() || expiresAt > System.currentTimeMillis())) {
-                libraryHttpCache.put(cacheKey, new CachedGet(response, etag, expiresAt));
-            } else {
-                libraryHttpCache.remove(cacheKey);
-            }
-        }
-        return response;
-    }
-
-    private static boolean isLibraryCacheablePath(String path) {
-        return path.startsWith("/me/playlists") || path.startsWith("/me/albums")
-                || path.startsWith("/me/tracks") || path.startsWith("/playlists/")
-                || path.startsWith("/albums/");
-    }
-
-    private static boolean isNoStore(HttpHeaders headers) {
-        return headers.firstValue("Cache-Control").orElse("")
-                .toLowerCase(java.util.Locale.ROOT).contains("no-store");
-    }
-
-    /** Uses Spotify's Cache-Control max-age/Age headers when supplied. */
-    private static long cacheExpiry(HttpHeaders headers, long nowMs) {
-        String cacheControl = headers.firstValue("Cache-Control").orElse("");
-        java.util.regex.Matcher matcher = java.util.regex.Pattern
-                .compile("(?:s-maxage|max-age)\\s*=\\s*(\\d+)", java.util.regex.Pattern.CASE_INSENSITIVE)
-                .matcher(cacheControl);
-        if (!matcher.find()) return nowMs;
-        try {
-            long maxAgeSeconds = Long.parseLong(matcher.group(1));
-            long ageSeconds = Long.parseLong(headers.firstValue("Age").orElse("0"));
-            return nowMs + Math.max(0L, maxAgeSeconds - ageSeconds) * 1_000L;
-        } catch (NumberFormatException ignored) {
-            return nowMs;
-        }
+        return api.send(method, path, jsonBody);
     }
 
     private static String errText(Throwable e) {
@@ -975,7 +900,7 @@ public final class SpotifyClient {
             }
 
             long now = System.currentTimeMillis();
-            if (now < apiCooldownUntilMs) {
+            if (now < api.cooldownUntilMs()) {
                 // Keep the last known playback card visible during the cooldown.
                 // Only show an unavailable state when there is no active snapshot to preserve.
                 if (snapshot.status() != Status.ACTIVE) {
@@ -2117,7 +2042,7 @@ public final class SpotifyClient {
     /** Перезагрузить все разделы медиатеки после авторизации или изменения списка. */
     public void reloadPlaylists() {
         // Re-authentication or explicit library commands should observe the latest server state.
-        libraryHttpCache.clear();
+        api.clearLibraryCache();
         playlistSnapshotIds.clear();
         loadedPlaylistSnapshotIds.clear();
         itemsTime.keySet().removeIf(key -> key.startsWith("playlist:"));
@@ -2149,64 +2074,7 @@ public final class SpotifyClient {
     }
 
     private static String apiMessage(String body) {
-        try {
-            JsonObject o = JsonParser.parseString(body).getAsJsonObject();
-            if (o.has("error") && o.get("error").isJsonObject()) return str(o.getAsJsonObject("error"), "message");
-            if (o.has("error_description")) return str(o, "error_description");
-        } catch (Exception ignored) {}
-        return "";
-    }
-
-    private record PageData(List<JsonObject> objects, int total) {}
-
-    /** Offset pagination used by Spotify's saved albums/tracks/shows/episodes/audiobooks endpoints. */
-    private PageData fetchOffsetPages(String endpoint) throws Exception {
-        List<JsonObject> out = new ArrayList<>();
-        int offset = 0;
-        int total = 0;
-        boolean first = true;
-        while (offset < 1000) {
-            String separator = endpoint.contains("?") ? "&" : "?";
-            HttpResponse<String> r = send("GET", endpoint + separator + "limit=50&offset=" + offset, null);
-            if (r.statusCode() != 200) {
-                if (r.statusCode() == 429) {
-                    long delay = Net.retryAfterDelayMillis(
-                            r.headers().firstValue("Retry-After").orElse(""), 5_000L, 5 * 60_000L);
-                    retryAfterMs = Math.max(retryAfterMs, delay);
-                }
-                if (r.statusCode() == 401) auth.invalidate();
-                throw new IOException("HTTP " + r.statusCode() + (apiMessage(r.body()).isEmpty() ? "" : ": " + apiMessage(r.body())));
-            }
-            JsonObject page = JsonParser.parseString(r.body()).getAsJsonObject();
-            if (first) { total = (int) lng(page, "total"); first = false; }
-            JsonArray arr = page.has("items") && page.get("items").isJsonArray() ? page.getAsJsonArray("items") : new JsonArray();
-            int got = 0;
-            for (JsonElement el : arr) {
-                got++;
-                if (el.isJsonObject()) out.add(el.getAsJsonObject());
-            }
-            boolean hasNext = page.has("next") && !page.get("next").isJsonNull();
-            if (!hasNext || got == 0) break;
-            offset += got;
-        }
-        return new PageData(out, total);
-    }
-
-    /** Fetch only the newest 50 saved tracks for lightweight near-live synchronization. */
-    private PageData fetchFirstPage(String endpoint) throws Exception {
-        String separator = endpoint.contains("?") ? "&" : "?";
-        HttpResponse<String> response = send("GET", endpoint + separator + "limit=50&offset=0", null);
-        if (response.statusCode() != 200) {
-            if (response.statusCode() == 401) auth.invalidate();
-            throw new IOException("HTTP " + response.statusCode()
-                    + (apiMessage(response.body()).isEmpty() ? "" : ": " + apiMessage(response.body())));
-        }
-        JsonObject page = JsonParser.parseString(response.body()).getAsJsonObject();
-        List<JsonObject> objects = new ArrayList<>();
-        JsonArray array = page.has("items") && page.get("items").isJsonArray()
-                ? page.getAsJsonArray("items") : new JsonArray();
-        for (JsonElement element : array) if (element.isJsonObject()) objects.add(element.getAsJsonObject());
-        return new PageData(objects, (int) lng(page, "total"));
+        return SpotifyApi.apiMessage(body);
     }
 
     private void refreshVisibleCoreLibrary() {
@@ -2216,7 +2084,7 @@ public final class SpotifyClient {
     private void refreshVisibleCoreLibrary(boolean immediate) {
         long refreshStartedAt = System.currentTimeMillis();
         if (!auth.isLoggedIn() || SpotifyPanelMod.config == null || !SpotifyPanelMod.config.visible
-                || visibleSelection == null || playlistsLoading.get() || refreshStartedAt < apiCooldownUntilMs
+                || visibleSelection == null || playlistsLoading.get() || refreshStartedAt < api.cooldownUntilMs()
                 || (immediate && refreshStartedAt - lastCoreLibraryRefreshAtMs < 5_000L)
                 || (!immediate && refreshStartedAt - lastCoreLibraryRefreshAtMs < CORE_LIBRARY_REFRESH_INTERVAL_MS)
                 || !coreLibraryLoading.compareAndSet(false, true)) return;
@@ -2224,9 +2092,9 @@ public final class SpotifyClient {
             // A full first-time load is already in progress; let it populate all categories.
             if (library.isEmpty()) return;
 
-            PageData playlistPage = fetchOffsetPages("/me/playlists");
-            PageData albumPage = fetchOffsetPages("/me/albums");
-            PageData likedPage = fetchFirstPage("/me/tracks");
+            SpotifyLibraryApi.PageData playlistPage = libraryApi.fetchOffsetPages("/me/playlists");
+            SpotifyLibraryApi.PageData albumPage = libraryApi.fetchOffsetPages("/me/albums");
+            SpotifyLibraryApi.PageData likedPage = libraryApi.fetchFirstPage("/me/tracks");
 
             List<LibraryEntry> freshPlaylists = new ArrayList<>();
             List<Playlist> freshPlaylistOnly = new ArrayList<>();
@@ -2324,8 +2192,7 @@ public final class SpotifyClient {
         String previous = playlistSnapshotIds.put(playlistId, snapshotId);
         if (previous == null || !previous.equals(snapshotId)) {
             itemsTime.remove("playlist:" + playlistId);
-            String itemPathPrefix = "GET /playlists/" + playlistId + "/items";
-            libraryHttpCache.keySet().removeIf(cacheKey -> cacheKey.startsWith(itemPathPrefix));
+            api.invalidatePlaylistItems(playlistId);
         }
     }
 
@@ -2354,37 +2221,6 @@ public final class SpotifyClient {
                 cancelLikedAdvanceTaskLocked(); // the next poll reschedules against the new list
             }
         }
-    }
-
-    private PageData fetchFollowedArtists() throws Exception {
-        List<JsonObject> out = new ArrayList<>();
-        String after = "";
-        int total = 0;
-        boolean first = true;
-        while (out.size() < 1000) {
-            String path = "/me/following?type=artist&limit=50" + (after.isEmpty() ? "" : "&after=" + after);
-            HttpResponse<String> r = send("GET", path, null);
-            if (r.statusCode() != 200) {
-                if (r.statusCode() == 429) {
-                    long delay = Net.retryAfterDelayMillis(
-                            r.headers().firstValue("Retry-After").orElse(""), 5_000L, 5 * 60_000L);
-                    retryAfterMs = Math.max(retryAfterMs, delay);
-                }
-                if (r.statusCode() == 401) auth.invalidate();
-                throw new IOException("HTTP " + r.statusCode() + (apiMessage(r.body()).isEmpty() ? "" : ": " + apiMessage(r.body())));
-            }
-            JsonObject root = JsonParser.parseString(r.body()).getAsJsonObject();
-            JsonObject artists = root.has("artists") && root.get("artists").isJsonObject() ? root.getAsJsonObject("artists") : new JsonObject();
-            if (first) { total = (int) lng(artists, "total"); first = false; }
-            JsonArray arr = artists.has("items") && artists.get("items").isJsonArray() ? artists.getAsJsonArray("items") : new JsonArray();
-            int got = 0;
-            for (JsonElement el : arr) { got++; if (el.isJsonObject()) out.add(el.getAsJsonObject()); }
-            JsonObject cursors = artists.has("cursors") && artists.get("cursors").isJsonObject() ? artists.getAsJsonObject("cursors") : new JsonObject();
-            String nextAfter = str(cursors, "after");
-            if (got == 0 || nextAfter.isEmpty() || nextAfter.equals(after)) break;
-            after = nextAfter;
-        }
-        return new PageData(out, total);
     }
 
     private Playlist parsePlaylist(JsonObject p) {
@@ -2482,7 +2318,7 @@ public final class SpotifyClient {
 
         // Regular and private/collaborative playlists.
         try {
-            PageData page = fetchOffsetPages("/me/playlists");
+            SpotifyLibraryApi.PageData page = libraryApi.fetchOffsetPages("/me/playlists");
             for (JsonObject obj : page.objects()) {
                 Playlist p = parsePlaylist(obj);
                 if (p != null && seen.add("playlist:" + p.id())) {
@@ -2504,7 +2340,7 @@ public final class SpotifyClient {
 
         // Saved albums.
         try {
-            PageData page = fetchOffsetPages("/me/albums");
+            SpotifyLibraryApi.PageData page = libraryApi.fetchOffsetPages("/me/albums");
             for (JsonObject wrapper : page.objects()) {
                 LibraryEntry entry = albumEntry(nested(wrapper, "album"));
                 if (entry != null && seen.add(entry.key())) all.add(entry);
@@ -2522,7 +2358,7 @@ public final class SpotifyClient {
 
         // Followed artists (cursor pagination rather than offset pagination).
         try {
-            PageData page = fetchFollowedArtists();
+            SpotifyLibraryApi.PageData page = libraryApi.fetchFollowedArtists();
             for (JsonObject obj : page.objects()) {
                 LibraryEntry entry = artistEntry(obj);
                 if (entry != null && seen.add(entry.key())) all.add(entry);
@@ -2540,7 +2376,7 @@ public final class SpotifyClient {
 
         // Liked songs are a synthetic collection backed by /me/tracks.
         try {
-            PageData page = fetchOffsetPages("/me/tracks");
+            SpotifyLibraryApi.PageData page = libraryApi.fetchOffsetPages("/me/tracks");
             List<Item> liked = new ArrayList<>();
             String cover = "";
             for (JsonObject wrapper : page.objects()) {
@@ -2565,7 +2401,7 @@ public final class SpotifyClient {
 
         // Saved podcast shows.
         try {
-            PageData page = fetchOffsetPages("/me/shows");
+            SpotifyLibraryApi.PageData page = libraryApi.fetchOffsetPages("/me/shows");
             for (JsonObject wrapper : page.objects()) {
                 LibraryEntry entry = showEntry(nested(wrapper, "show"));
                 if (entry != null && seen.add(entry.key())) all.add(entry);
@@ -2583,7 +2419,7 @@ public final class SpotifyClient {
 
         // Saved episodes as a single collection.
         try {
-            PageData page = fetchOffsetPages("/me/episodes");
+            SpotifyLibraryApi.PageData page = libraryApi.fetchOffsetPages("/me/episodes");
             List<Item> savedEpisodes = new ArrayList<>();
             String cover = "";
             for (JsonObject wrapper : page.objects()) {
@@ -2612,7 +2448,7 @@ public final class SpotifyClient {
 
         // Audiobooks.
         try {
-            PageData page = fetchOffsetPages("/me/audiobooks");
+            SpotifyLibraryApi.PageData page = libraryApi.fetchOffsetPages("/me/audiobooks");
             for (JsonObject wrapper : page.objects()) {
                 LibraryEntry entry = audiobookEntry(nested(wrapper, "audiobook"));
                 if (entry != null && seen.add(entry.key())) all.add(entry);
@@ -2755,26 +2591,29 @@ public final class SpotifyClient {
 
         if (shouldStart.get()) {
             exec.submit(() -> {
+                List<Item> loadedItems = null;
                 try {
-                    loadItems(entry, key);
+                    loadedItems = loadItems(entry, key);
                 } catch (Exception e) {
                     itemErrors.put(key, "Содержимое: " + errText(e));
                 } finally {
-                    future.complete(cachedItems(key));
+                    List<Item> cachedResult = cachedItems(key);
+                    future.complete(cachedResult != null ? cachedResult : loadedItems);
                     itemLoads.remove(key, future);
+                    trimItemCache();
                 }
             });
         }
         return future;
     }
 
-    private void loadItems(LibraryEntry entry, String key) throws Exception {
+    private List<Item> loadItems(LibraryEntry entry, String key) throws Exception {
         List<Item> out = new ArrayList<>();
         String playlistSnapshotAtStart = "playlist".equals(entry.kind())
                 ? playlistSnapshotIds.getOrDefault(entry.id(), "") : "";
-        int offset = 0;
+        long offset = 0L;
         boolean failed = false;
-        while (offset < 1000) {
+        while (true) {
             String endpoint;
             switch (entry.kind()) {
                 case "playlist" -> endpoint = "/playlists/" + entry.id() + "/items";
@@ -2784,7 +2623,7 @@ public final class SpotifyClient {
                 case "audiobook" -> endpoint = "/audiobooks/" + entry.id() + "/chapters";
                 default -> {
                     itemErrors.put(key, "Для этого раздела список элементов не поддерживается.");
-                    return;
+                    return null;
                 }
             }
             String separator = endpoint.contains("?") ? "&" : "?";
@@ -2827,9 +2666,9 @@ public final class SpotifyClient {
                 }
             }
             cacheItems(key, new ArrayList<>(out));
-            boolean hasNext = page.has("next") && !page.get("next").isJsonNull();
-            if (!hasNext || got == 0) break;
-            offset += got;
+            long nextOffset = SpotifyPagination.nextOffset(page, offset, got);
+            if (nextOffset < 0L) break;
+            offset = nextOffset;
         }
         if (!failed) {
             cacheItemsAndTimestamp(key, List.copyOf(out));
@@ -2852,6 +2691,7 @@ public final class SpotifyClient {
             // mark the incomplete result as a fresh cache entry.
             cacheItems(key, List.copyOf(out));
         }
+        return failed && out.isEmpty() ? null : List.copyOf(out);
     }
 
     /**

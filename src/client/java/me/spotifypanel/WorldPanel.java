@@ -251,8 +251,8 @@ public final class WorldPanel {
     private static long candidatePlayingTrackSinceNs;
     private static volatile int scrollArea;
     private static volatile double wheelDelta;
-    private static boolean scrollHooked;
-    private static GLFWScrollCallback previousScroll;
+    private static long scrollHookWindow;
+    private static GLFWScrollCallback scrollCallback;
     private static long inputHookWindow;
     private static GLFWCharCallback previousChar;
     private static GLFWKeyCallback previousKey;
@@ -674,18 +674,34 @@ public final class WorldPanel {
     }
 
     private static void hookScroll(long handle) {
-        if (scrollHooked) return;
-        scrollHooked = true;
-        previousScroll = GLFW.glfwSetScrollCallback(handle, (window, xOffset, yOffset) -> {
-            // Wheel is reserved for scrolling the library and track lists only while
-            // the panel is visible in a world with chat open. Otherwise pass it to Minecraft.
+        if (handle == 0L || scrollHookWindow == handle) return;
+
+        // Minecraft may recreate the native window after display changes. Keep one
+        // callback per live handle and preserve the callback that was installed before ours.
+        final GLFWScrollCallback[] previousForWindow = new GLFWScrollCallback[1];
+        GLFWScrollCallback installed = GLFWScrollCallback.create((window, xOffset, yOffset) -> {
+            if (window != scrollHookWindow) {
+                GLFWScrollCallback previous = previousForWindow[0];
+                if (previous != null) previous.invoke(window, xOffset, yOffset);
+                return;
+            }
+
             MinecraftClient mc = MinecraftClient.getInstance();
-            boolean panelInputActive = SpotifyPanelMod.config.visible && mc.player != null
-                    && mc.world != null && (mc.currentScreen instanceof ChatScreen
+            boolean panelInputActive = SpotifyPanelMod.config != null
+                    && SpotifyPanelMod.config.visible && mc.player != null && mc.world != null
+                    && (mc.currentScreen instanceof ChatScreen
                     || (interactionMode && mc.currentScreen == null));
-            if (panelInputActive && scrollArea != 0) wheelDelta += yOffset;
-            else if (previousScroll != null) previousScroll.invoke(window, xOffset, yOffset);
+            if (panelInputActive && scrollArea != 0) {
+                wheelDelta += yOffset;
+            } else {
+                GLFWScrollCallback previous = previousForWindow[0];
+                if (previous != null) previous.invoke(window, xOffset, yOffset);
+            }
         });
+
+        previousForWindow[0] = GLFW.glfwSetScrollCallback(handle, installed);
+        scrollCallback = installed;
+        scrollHookWindow = handle;
     }
 
     /**
