@@ -1,4 +1,6 @@
-package me.spotifypanel;
+package me.spotifypanel.integrations.spotify;
+
+import me.spotifypanel.SpotifyPanelMod;
 
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
@@ -174,6 +176,8 @@ public final class SpotifyClient {
 
     private final SpotifyAuth auth;
     private final CacheManager cacheManager;
+    private final SpotifyApi api;
+    private final SpotifyLibraryApi libraryApi;
     private final ScheduledExecutorService exec = Executors.newScheduledThreadPool(4, r -> {
         Thread t = new Thread(r, "spotifypanel");
         t.setDaemon(true);
@@ -182,16 +186,8 @@ public final class SpotifyClient {
 
     /** Команды управления идут строго по очереди, чтобы громкость/перемотка не приходили в перепутанном порядке. */
     /** One coordinator, four providers, and a single end-to-end search deadline. */
-    private static final long LYRICS_MAX_SEARCH_MS = 8_000L;
-    private static final long LYRICS_FAST_PASS_TIMEOUT_MS = 3_000L;
-    private static final long LYRICS_PROVIDER_TIMEOUT_MS = 6_500L;
     private final ExecutorService lyricsExecutor = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "spotifypanel-lyrics-coordinator");
-        t.setDaemon(true);
-        return t;
-    });
-    private final ExecutorService lyricsProviderExecutor = Executors.newFixedThreadPool(4, r -> {
-        Thread t = new Thread(r, "spotifypanel-lyrics-provider");
         t.setDaemon(true);
         return t;
     });
@@ -205,18 +201,7 @@ public final class SpotifyClient {
     private static final long MAX_CACHED_LYRICS_BYTES = 8L * 1024L * 1024L;
     private final BoundedLruCache<String, Lyrics> lyricsRamCache = new BoundedLruCache<>(
             MAX_CACHED_LYRICS_TRACKS, MAX_CACHED_LYRICS_BYTES, SpotifyClient::estimateLyricsWeight);
-
-    // Provider cooldowns are shared across track changes; honor Retry-After per service.
-    private volatile long liriqoCooldownUntilMs;
-    private volatile long lyricaCooldownUntilMs;
-    private volatile long betterLyricsCooldownUntilMs;
-
-    // Artwork network I/O and decoding must not occupy the player/library scheduler.
-    private final ScheduledExecutorService coverExec = Executors.newScheduledThreadPool(2, r -> {
-        Thread t = new Thread(r, "spotifypanel-covers");
-        t.setDaemon(true);
-        return t;
-    });
+    private final SpotifyLyricsProviders lyricsProviders = new SpotifyLyricsProviders();
 
     private final ExecutorService ctl = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "spotifypanel-ctl");
@@ -251,12 +236,8 @@ public final class SpotifyClient {
     private volatile long nextPlaylistTry = 0;
     private volatile long retryAfterMs = 0;
     // Shared Spotify API cooldown after HTTP 429; all background requests honor Retry-After.
-    private volatile long apiCooldownUntilMs = 0;
     private volatile int playlistFails = 0;
 
-    private synchronized void extendApiCooldown(long untilMs) {
-        apiCooldownUntilMs = Math.max(apiCooldownUntilMs, untilMs);
-    }
     private final java.util.concurrent.atomic.AtomicBoolean playlistsLoading = new java.util.concurrent.atomic.AtomicBoolean();
     private final AtomicBoolean coreLibraryLoading = new AtomicBoolean();
     private static final int MAX_CACHED_ITEM_RECORDS = 500;
@@ -271,8 +252,6 @@ public final class SpotifyClient {
     private final Map<String, CompletableFuture<List<Item>>> itemLoads = new ConcurrentHashMap<>();
     // Spotify does not push library-change events to third-party Web API clients.
     // Revalidate library GETs with ETags/Cache-Control instead of downloading unchanged pages.
-    private record CachedGet(HttpResponse<String> response, String etag, long expiresAtMs) {}
-    private final Map<String, CachedGet> libraryHttpCache = new ConcurrentHashMap<>();
     private final Map<String, String> playlistSnapshotIds = new ConcurrentHashMap<>();
     private final Map<String, String> loadedPlaylistSnapshotIds = new ConcurrentHashMap<>();
     private volatile long lastCoreLibraryRefreshAtMs;
@@ -606,26 +585,14 @@ public final class SpotifyClient {
         }
     }
 
-    // обложки
-    // Pixel arrays are the largest RAM cache. Weighted LRU caps prevent browsing a large
-    // library from retaining every downloaded cover and every generated display size.
-    private final BoundedLruCache<String, int[]> rawCache = new BoundedLruCache<>(
-            64L * 1024L * 1024L, pixels -> (long) pixels.length * Integer.BYTES);
-    private final BoundedLruCache<String, int[]> mosaics = new BoundedLruCache<>(
-            24L * 1024L * 1024L, pixels -> (long) pixels.length * Integer.BYTES);
-    private final BoundedLruCache<String, Integer> coverAccents = new BoundedLruCache<>(
-            512L * 1024L, ignored -> 32L);
-    private final Set<String> coverLoading = ConcurrentHashMap.newKeySet();
-    // Failed artwork is retried with exponential backoff instead of being marked
-    // permanently unavailable. This handles temporary CDN/network/decode failures.
-    private final Map<String, Long> coverRetryAtMs = new ConcurrentHashMap<>();
-    private final Map<String, AtomicInteger> coverAttempts = new ConcurrentHashMap<>();
-    // Render thread drains these URLs and repaints only the visible artwork regions.
-    private final ConcurrentLinkedQueue<String> completedCoverUrls = new ConcurrentLinkedQueue<>();
+    private final SpotifyArtworkManager artworkManager;
 
     public SpotifyClient(SpotifyAuth auth, CacheManager cacheManager) {
         this.auth = auth;
         this.cacheManager = cacheManager;
+        this.artworkManager = new SpotifyArtworkManager(cacheManager);
+        this.api = new SpotifyApi(auth, delayMs -> retryAfterMs = Math.max(retryAfterMs, delayMs));
+        this.libraryApi = new SpotifyLibraryApi(api, auth);
     }
 
     public void start() {
@@ -706,14 +673,9 @@ public final class SpotifyClient {
 
     /** Clears all bounded in-memory artwork, lyrics, library-item and HTTP response caches. */
     public void clearRamCaches() {
-        rawCache.clear();
-        mosaics.clear();
-        coverAccents.clear();
-        coverRetryAtMs.clear();
-        coverAttempts.clear();
-        completedCoverUrls.clear();
+        artworkManager.clearRamCaches();
         lyricsRamCache.clear();
-        libraryHttpCache.clear();
+        api.clearLibraryCache();
         synchronized (itemCacheLock) {
             itemErrors.clear();
             itemsTime.clear();
@@ -724,17 +686,13 @@ public final class SpotifyClient {
     }
 
     public String ramCacheSummary() {
-        double rawMb = rawCache.currentWeight() / (1024.0 * 1024.0);
-        double mosaicMb = mosaics.currentWeight() / (1024.0 * 1024.0);
         double lyricsMb = lyricsRamCache.currentWeight() / (1024.0 * 1024.0);
-        return "Обложки: " + rawCache.size() + " основных / " + mosaics.size()
-                + " уменьшенных, "
-                + String.format(java.util.Locale.ROOT, "%.1f + %.1f МБ", rawMb, mosaicMb)
-                + " из 64 + 24 МБ; тексты: " + lyricsRamCache.size() + "/"
-                + MAX_CACHED_LYRICS_TRACKS + " треков ("
-                + String.format(java.util.Locale.ROOT, "%.2f МБ", lyricsMb) + " из 8 МБ); записи треков/списков: "
-                + cachedItemRecordCount() + " (LRU-лимит " + MAX_CACHED_ITEM_RECORDS
-                + "; избранное и сохранённые эпизоды закреплены)";
+        return artworkManager.ramCacheSummary()
+                + "; тексты: " + lyricsRamCache.size() + "/" + MAX_CACHED_LYRICS_TRACKS
+                + " треков (" + String.format(java.util.Locale.ROOT, "%.2f МБ", lyricsMb)
+                + " из 8 МБ); записи треков/списков: " + cachedItemRecordCount()
+                + " (LRU-лимит " + MAX_CACHED_ITEM_RECORDS
+                + "; активный список, избранное и сохранённые эпизоды закреплены)";
     }
 
     public List<Playlist> playlists() { return playlists; }
@@ -762,6 +720,12 @@ public final class SpotifyClient {
         return value == null ? List.of() : value;
     }
 
+    private boolean isPinnedItemCacheKey(String key) {
+        LibraryEntry selected = visibleSelection;
+        return ItemCachePolicy.isPinned(key, itemLoads.containsKey(key),
+                selected == null ? null : selected.key());
+    }
+
     private void cacheItems(String key, List<Item> value) {
         cacheItems(key, value, false);
     }
@@ -780,28 +744,36 @@ public final class SpotifyClient {
             itemCacheLru.put(key, Boolean.TRUE);
             if (refreshTimestamp) itemsTime.put(key, System.currentTimeMillis());
 
-            while (cachedItemRecords > MAX_CACHED_ITEM_RECORDS && !itemCacheLru.isEmpty()) {
-                Iterator<String> iterator = itemCacheLru.keySet().iterator();
-                String oldestKey = null;
-                while (iterator.hasNext()) {
-                    String candidate = iterator.next();
-                    // Favorites and saved episodes are core library sections. Keep them
-                    // available even when their combined size is above the soft LRU cap.
-                    if (!"saved_tracks:liked".equals(candidate)
-                            && !"saved_episodes:episodes".equals(candidate)) {
-                        oldestKey = candidate;
-                        iterator.remove();
-                        break;
-                    }
+            trimItemCacheLocked();
+        }
+    }
+
+    private void trimItemCache() {
+        synchronized (itemCacheLock) {
+            trimItemCacheLocked();
+        }
+    }
+
+    private void trimItemCacheLocked() {
+        while (cachedItemRecords > MAX_CACHED_ITEM_RECORDS && !itemCacheLru.isEmpty()) {
+            Iterator<String> iterator = itemCacheLru.keySet().iterator();
+            String oldestKey = null;
+            while (iterator.hasNext()) {
+                String candidate = iterator.next();
+                // Protect in-flight and visible collections as well as core library sections.
+                if (!isPinnedItemCacheKey(candidate)) {
+                    oldestKey = candidate;
+                    iterator.remove();
+                    break;
                 }
-                if (oldestKey == null) break;
-                List<Item> removed = items.remove(oldestKey);
-                if (removed != null) {
-                    cachedItemRecords -= Math.max(1, removed.size());
-                    itemsTime.remove(oldestKey);
-                    itemErrors.remove(oldestKey);
-                    loadedPlaylistSnapshotIds.remove(oldestKey);
-                }
+            }
+            if (oldestKey == null) break;
+            List<Item> removed = items.remove(oldestKey);
+            if (removed != null) {
+                cachedItemRecords -= Math.max(1, removed.size());
+                itemsTime.remove(oldestKey);
+                itemErrors.remove(oldestKey);
+                loadedPlaylistSnapshotIds.remove(oldestKey);
             }
         }
     }
@@ -866,85 +838,7 @@ public final class SpotifyClient {
     // ------------------------------------------------------------- HTTP
 
     private HttpResponse<String> send(String method, String path, String jsonBody) throws Exception {
-        long remainingCooldown = apiCooldownUntilMs - System.currentTimeMillis();
-        if (remainingCooldown > 0) {
-            throw new IOException("Spotify временно ограничил запросы. Повтори через "
-                    + Math.max(1, (remainingCooldown + 999) / 1000) + " сек.");
-        }
-
-        String cacheKey = method.toUpperCase(java.util.Locale.ROOT) + " " + path;
-        boolean cacheableGet = "GET".equalsIgnoreCase(method) && isLibraryCacheablePath(path);
-        long now = System.currentTimeMillis();
-        CachedGet cached = cacheableGet ? libraryHttpCache.get(cacheKey) : null;
-        if (cached != null && now < cached.expiresAtMs()) {
-            return cached.response();
-        }
-
-        HttpRequest.Builder b = HttpRequest.newBuilder(URI.create("https://api.spotify.com/v1" + path))
-                .header("Authorization", "Bearer " + auth.accessToken())
-                .timeout(Duration.ofSeconds(10));
-        if (cacheableGet && cached != null && !cached.etag().isEmpty()) {
-            b.header("If-None-Match", cached.etag());
-        }
-        if (jsonBody == null) {
-            b.method(method, HttpRequest.BodyPublishers.noBody());
-        } else {
-            b.header("Content-Type", "application/json").method(method, HttpRequest.BodyPublishers.ofString(jsonBody));
-        }
-        HttpResponse<String> response = Net.http().send(b.build(), HttpResponse.BodyHandlers.ofString());
-        if (response.statusCode() == 429) {
-            long delayMs = Net.retryAfterDelayMillis(
-                    response.headers().firstValue("Retry-After").orElse(""), 5_000L, 5 * 60_000L);
-            extendApiCooldown(System.currentTimeMillis() + Math.max(1_000L, delayMs));
-        }
-
-        if (cacheableGet && response.statusCode() == 304 && cached != null) {
-            long expiresAt = cacheExpiry(response.headers(), System.currentTimeMillis());
-            if (isNoStore(response.headers())) {
-                libraryHttpCache.remove(cacheKey);
-            } else {
-                libraryHttpCache.put(cacheKey, new CachedGet(cached.response(), cached.etag(), expiresAt));
-            }
-            // Callers receive the original successful response/body transparently.
-            return cached.response();
-        }
-        if (cacheableGet && response.statusCode() == 200) {
-            String etag = response.headers().firstValue("ETag").orElse("");
-            long expiresAt = cacheExpiry(response.headers(), System.currentTimeMillis());
-            if (!isNoStore(response.headers()) && (!etag.isEmpty() || expiresAt > System.currentTimeMillis())) {
-                libraryHttpCache.put(cacheKey, new CachedGet(response, etag, expiresAt));
-            } else {
-                libraryHttpCache.remove(cacheKey);
-            }
-        }
-        return response;
-    }
-
-    private static boolean isLibraryCacheablePath(String path) {
-        return path.startsWith("/me/playlists") || path.startsWith("/me/albums")
-                || path.startsWith("/me/tracks") || path.startsWith("/playlists/")
-                || path.startsWith("/albums/");
-    }
-
-    private static boolean isNoStore(HttpHeaders headers) {
-        return headers.firstValue("Cache-Control").orElse("")
-                .toLowerCase(java.util.Locale.ROOT).contains("no-store");
-    }
-
-    /** Uses Spotify's Cache-Control max-age/Age headers when supplied. */
-    private static long cacheExpiry(HttpHeaders headers, long nowMs) {
-        String cacheControl = headers.firstValue("Cache-Control").orElse("");
-        java.util.regex.Matcher matcher = java.util.regex.Pattern
-                .compile("(?:s-maxage|max-age)\\s*=\\s*(\\d+)", java.util.regex.Pattern.CASE_INSENSITIVE)
-                .matcher(cacheControl);
-        if (!matcher.find()) return nowMs;
-        try {
-            long maxAgeSeconds = Long.parseLong(matcher.group(1));
-            long ageSeconds = Long.parseLong(headers.firstValue("Age").orElse("0"));
-            return nowMs + Math.max(0L, maxAgeSeconds - ageSeconds) * 1_000L;
-        } catch (NumberFormatException ignored) {
-            return nowMs;
-        }
+        return api.send(method, path, jsonBody);
     }
 
     private static String errText(Throwable e) {
@@ -975,11 +869,11 @@ public final class SpotifyClient {
             }
 
             long now = System.currentTimeMillis();
-            if (now < apiCooldownUntilMs) {
+            if (now < api.cooldownUntilMs()) {
                 // Keep the last known playback card visible during the cooldown.
                 // Only show an unavailable state when there is no active snapshot to preserve.
                 if (snapshot.status() != Status.ACTIVE) {
-                    snapshot = Snapshot.error("Spotify временно ограничил запросы. Повторная проверка позже.");
+                    snapshot = Snapshot.error(api.cooldownMessage());
                 }
                 return;
             }
@@ -1215,7 +1109,7 @@ public final class SpotifyClient {
         try {
             lyricsFuture = lyricsExecutor.submit(() -> {
                 if (requestId != lyricsRequestSequence.get()) return;
-                Lyrics result = fetchLyrics(track, requestId);
+                Lyrics result = lyricsProviders.fetch(track);
                 if (requestId != lyricsRequestSequence.get() || !isLyricsTrackCurrent(uri)) return;
 
                 if (isCacheableLyrics(result)) {
@@ -1231,828 +1125,6 @@ public final class SpotifyClient {
             }
             LOG.debug("Lyrics lookup could not be queued", rejected);
         }
-    }
-
-    private Lyrics fetchLyrics(Track track, long requestId) {
-        String uri = track.uri();
-        String title = track.title() == null ? "" : track.title().trim();
-        String artists = track.artists() == null ? "" : track.artists().trim();
-        String artist = artists.contains(",") ? artists.substring(0, artists.indexOf(',')).trim() : artists;
-        String album = track.albumName() == null ? "" : track.albumName().trim();
-        String isrc = track.isrc() == null ? "" : track.isrc().trim();
-        long durationSeconds = Math.max(0L, Math.round(track.durationMs() / 1000.0));
-        if (title.isEmpty() || artist.isEmpty() || durationSeconds <= 0 || durationSeconds > 3600) {
-            return new Lyrics(uri, LyricsStatus.NOT_FOUND, false, List.of(), List.of(),
-                    "Недостаточно данных для поиска текста");
-        }
-
-        CompletionService<Lyrics> completion = new ExecutorCompletionService<>(lyricsProviderExecutor);
-        List<Future<Lyrics>> requests = new ArrayList<>(5);
-        Future<Lyrics> liriQoFast = completion.submit(() -> fetchProviderSafely(uri, "LiriQo fast", () ->
-                fetchLyricsFromLiriQo(uri, title, artist, album, durationSeconds, isrc, false)));
-        requests.add(liriQoFast);
-        requests.add(completion.submit(() -> fetchProviderSafely(uri, "Lyrica", () ->
-                fetchLyricsFromLyrica(uri, title, artist, album, durationSeconds))));
-        requests.add(completion.submit(() -> fetchProviderSafely(uri, "Better Lyrics TTML", () ->
-                fetchLyricsFromBetterLyricsTtml(uri, title, artist, album, durationSeconds))));
-        requests.add(completion.submit(() -> fetchProviderSafely(uri, "Better Lyrics / Kugou", () ->
-                fetchLyricsFromBetterLyrics(uri, title, artist, album, durationSeconds))));
-
-        Lyrics lastError = null;
-        Lyrics instrumentalCandidate = null;
-        long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(LYRICS_MAX_SEARCH_MS);
-        int completed = 0;
-        int total = requests.size();
-        boolean fullLiriQoStarted = false;
-
-        try {
-            while (completed < total) {
-                long remaining = deadlineNanos - System.nanoTime();
-                if (remaining <= 0L) break;
-                Future<Lyrics> finished = completion.poll(remaining, TimeUnit.NANOSECONDS);
-                if (finished == null) break;
-                completed++;
-
-                try {
-                    Lyrics candidate = finished.get();
-
-                    // fast=1 is latency-oriented and can return fewer candidates.
-                    // On a miss, run one completeness-oriented full search in the
-                    // remaining portion of this same deadline (never add a second wait).
-                    boolean fastSearchMissed = candidate != null
-                            && (candidate.status() == LyricsStatus.NOT_FOUND
-                            || (candidate.status() == LyricsStatus.ERROR
-                            && !isProviderAuthorizationError(candidate.message())
-                            && !candidate.message().toLowerCase(java.util.Locale.ROOT).contains("ограничил")
-                            && !candidate.message().contains("429")));
-                    if (finished == liriQoFast && !fullLiriQoStarted && fastSearchMissed) {
-                        fullLiriQoStarted = true;
-                        Future<Lyrics> full = completion.submit(() -> fetchProviderSafely(
-                                uri, "LiriQo full", () -> fetchLyricsFromLiriQo(
-                                        uri, title, artist, album, durationSeconds, isrc, true)));
-                        requests.add(full);
-                        total++;
-                        LOG.debug("LiriQo fast pass missed {}; started full search in remaining budget", title);
-                    }
-
-                    if (candidate != null && candidate.status() == LyricsStatus.FOUND
-                            && !candidate.syncedLines().isEmpty()) {
-                        LOG.debug("Synced lyrics found by {} for {} ({} lines)",
-                                candidate.message().isBlank() ? "provider" : candidate.message(),
-                                title, candidate.syncedLines().size());
-                        return candidate;
-                    }
-                    if (candidate != null && candidate.status() == LyricsStatus.INSTRUMENTAL) {
-                        instrumentalCandidate = candidate;
-                    }
-                    if (candidate != null && candidate.status() == LyricsStatus.ERROR) {
-                        if (isProviderAuthorizationError(candidate.message())) {
-                            LOG.debug("{} declined the request; other sources continue", candidate.message());
-                        } else {
-                            lastError = candidate;
-                        }
-                    }
-                } catch (ExecutionException failedProvider) {
-                    LOG.debug("Lyrics provider failed for {}", title, failedProvider.getCause());
-                }
-            }
-        } catch (InterruptedException interrupted) {
-            Thread.currentThread().interrupt();
-            return new Lyrics(uri, LyricsStatus.ERROR, false, List.of(), List.of(),
-                    "Поиск текста прерван");
-        } finally {
-            for (Future<Lyrics> request : requests) request.cancel(true);
-        }
-
-        if (instrumentalCandidate != null) return instrumentalCandidate;
-        if (lastError != null) return lastError;
-        if (completed < total) {
-            return new Lyrics(uri, LyricsStatus.ERROR, false, List.of(), List.of(),
-                    "Источники не успели ответить за 8 секунд");
-        }
-        return new Lyrics(uri, LyricsStatus.NOT_FOUND, false, List.of(), List.of(),
-                "Синхронизированный текст не найден");
-    }
-
-    private static boolean isProviderAuthorizationError(String message) {
-        if (message == null) return false;
-        String normalized = message.toLowerCase(java.util.Locale.ROOT);
-        return normalized.contains("401") || normalized.contains("403")
-                || normalized.contains("unauthorized") || normalized.contains("forbidden")
-                || normalized.contains("отклонил запрос")
-                || normalized.contains("api key") || normalized.contains("api-key");
-    }
-
-    @FunctionalInterface
-    private interface LyricsLookup { Lyrics run() throws Exception; }
-
-    private Lyrics fetchProviderSafely(String uri, String provider, LyricsLookup lookup) {
-        long startedNanos = System.nanoTime();
-        try {
-            Lyrics result = lookup.run();
-            long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNanos);
-            LOG.debug("{} lyrics lookup finished in {} ms: {} ({} synced lines)",
-                    provider, elapsedMs, result.status(), result.syncedLines().size());
-            return result;
-        } catch (InterruptedException interrupted) {
-            Thread.currentThread().interrupt();
-            return new Lyrics(uri, LyricsStatus.ERROR, false, List.of(), List.of(),
-                    provider + ": запрос отменён");
-        } catch (Exception failure) {
-            long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNanos);
-            LOG.debug("{} lyrics lookup failed after {} ms", provider, elapsedMs, failure);
-            return new Lyrics(uri, LyricsStatus.ERROR, false, List.of(), List.of(),
-                    provider + " временно недоступен: " + errText(failure));
-        }
-    }
-
-    private Lyrics fetchLyricsFromLyrica(String uri, String title, String artist,
-                                         String album, long durationSeconds) throws Exception {
-        long now = System.currentTimeMillis();
-        if (lyricaCooldownUntilMs > now) {
-            return new Lyrics(uri, LyricsStatus.ERROR, false, List.of(), List.of(),
-                    "Lyrica временно ограничил запросы");
-        }
-        String query = "artist=" + encodeQuery(artist)
-                + "&song=" + encodeQuery(title)
-                + "&timestamps=true&fast=true";
-        if (!album.isBlank()) query += "&album=" + encodeQuery(album);
-        if (durationSeconds > 0) query += "&duration=" + durationSeconds;
-        URI endpoint = URI.create("https://wilooper-lyrica.hf.space/lyrics/?" + query);
-        HttpRequest request = HttpRequest.newBuilder(endpoint)
-                .timeout(Duration.ofMillis(LYRICS_PROVIDER_TIMEOUT_MS))
-                .header("Accept", "application/json")
-                .header("User-Agent", "SpotifyPanelMod/1.0 (Lyrica lyrics integration)")
-                .GET().build();
-        HttpResponse<String> response = Net.http().send(request, HttpResponse.BodyHandlers.ofString());
-        if (response.statusCode() == 429 || response.statusCode() == 503) {
-            long delay = Net.retryAfterDelayMillis(response.headers().firstValue("Retry-After").orElse(""),
-                    15_000L, 300_000L);
-            lyricaCooldownUntilMs = Math.max(lyricaCooldownUntilMs, System.currentTimeMillis() + delay);
-            return new Lyrics(uri, LyricsStatus.ERROR, false, List.of(), List.of(),
-                    "Lyrica временно ограничил запросы");
-        }
-        if (response.statusCode() == 404) {
-            return new Lyrics(uri, LyricsStatus.NOT_FOUND, false, List.of(), List.of(), "Lyrica не нашёл текст");
-        }
-        if (response.statusCode() != 200) {
-            return new Lyrics(uri, LyricsStatus.ERROR, false, List.of(), List.of(),
-                    "Lyrica: HTTP " + response.statusCode());
-        }
-        JsonElement parsed = JsonParser.parseString(response.body());
-        if (!parsed.isJsonObject()) return new Lyrics(uri, LyricsStatus.NOT_FOUND, false,
-                List.of(), List.of(), "Lyrica вернул пустой ответ");
-        JsonObject root = parsed.getAsJsonObject();
-        JsonObject data = root.has("data") && root.get("data").isJsonObject()
-                ? root.getAsJsonObject("data") : root;
-        String status = str(root, "status");
-        if (!status.isBlank() && !"success".equalsIgnoreCase(status)) {
-            return new Lyrics(uri, LyricsStatus.NOT_FOUND, false, List.of(), List.of(), "Lyrica не нашёл текст");
-        }
-        if (!matchesTrackMetadata(title, artist, durationSeconds * 1000L, data)) {
-            LOG.debug("Rejected Lyrica result because its title/artist metadata does not match: {} / {}",
-                    metadataText(data, "title", "song"), metadataText(data, "artist", "artists"));
-            return new Lyrics(uri, LyricsStatus.NOT_FOUND, false, List.of(), List.of(),
-                    "Lyrica вернул текст другого трека; совпадение отклонено");
-        }
-        List<LyricLine> timed = parseLyricaTimedLines(data);
-        if (timed.isEmpty()) {
-            if (bool(data, "instrumental")) return new Lyrics(uri, LyricsStatus.INSTRUMENTAL,
-                    true, List.of(), List.of(), "Инструментальная композиция");
-            return new Lyrics(uri, LyricsStatus.NOT_FOUND, false, List.of(), List.of(),
-                    "Lyrica не нашёл синхронизированный текст");
-        }
-        return new Lyrics(uri, LyricsStatus.FOUND, false, List.of(), timed, "Lyrica");
-    }
-
-    private Lyrics fetchLyricsFromBetterLyricsTtml(String uri, String title, String artist,
-                                                    String album, long durationSeconds) throws Exception {
-        long now = System.currentTimeMillis();
-        if (betterLyricsCooldownUntilMs > now) {
-            return new Lyrics(uri, LyricsStatus.ERROR, false, List.of(), List.of(),
-                    "Better Lyrics временно ограничил запросы");
-        }
-
-        String query = "s=" + encodeQuery(title)
-                + "&a=" + encodeQuery(artist)
-                + "&al=" + encodeQuery(album)
-                + "&d=" + durationSeconds;
-        URI endpoint = URI.create("https://api.betterlyrics.org/getLyrics?" + query);
-        HttpRequest request = HttpRequest.newBuilder(endpoint)
-                .timeout(Duration.ofMillis(LYRICS_PROVIDER_TIMEOUT_MS))
-                .header("Accept", "application/json")
-                .header("User-Agent", "SpotifyPanelMod/1.0 (Better Lyrics TTML integration)")
-                .GET().build();
-
-        HttpResponse<String> response = Net.http().send(request, HttpResponse.BodyHandlers.ofString());
-        if (response.statusCode() == 429 || response.statusCode() == 503) {
-            long delay = Net.retryAfterDelayMillis(response.headers().firstValue("Retry-After").orElse(""),
-                    15_000L, 300_000L);
-            betterLyricsCooldownUntilMs = Math.max(betterLyricsCooldownUntilMs,
-                    System.currentTimeMillis() + delay);
-            return new Lyrics(uri, LyricsStatus.ERROR, false, List.of(), List.of(),
-                    "Better Lyrics временно ограничил запросы");
-        }
-        if (response.statusCode() == 404) {
-            return new Lyrics(uri, LyricsStatus.NOT_FOUND, false, List.of(), List.of(),
-                    "Better Lyrics TTML не нашёл текст");
-        }
-        if (response.statusCode() == 401) {
-            return new Lyrics(uri, LyricsStatus.ERROR, false, List.of(), List.of(),
-                    "Better Lyrics TTML требует ключ для нового текста");
-        }
-        if (response.statusCode() != 200) {
-            return new Lyrics(uri, LyricsStatus.ERROR, false, List.of(), List.of(),
-                    "Better Lyrics TTML: HTTP " + response.statusCode());
-        }
-
-        JsonElement parsed = JsonParser.parseString(response.body());
-        if (!parsed.isJsonObject()) {
-            return new Lyrics(uri, LyricsStatus.NOT_FOUND, false, List.of(), List.of(),
-                    "Better Lyrics TTML вернул пустой ответ");
-        }
-        JsonObject root = parsed.getAsJsonObject();
-        String ttml = str(root, "ttml");
-        if (ttml.isBlank()) ttml = str(root, "lyrics");
-        List<LyricLine> timed = parseTtmlTimedLines(ttml);
-        if (timed.isEmpty()) {
-            return new Lyrics(uri, LyricsStatus.NOT_FOUND, false, List.of(), List.of(),
-                    "Better Lyrics TTML не вернул синхронизированные строки");
-        }
-        return new Lyrics(uri, LyricsStatus.FOUND, false, List.of(), timed, "Better Lyrics / TTML");
-    }
-
-    private Lyrics fetchLyricsFromBetterLyrics(String uri, String title, String artist,
-                                               String album, long durationSeconds) throws Exception {
-        long now = System.currentTimeMillis();
-        if (betterLyricsCooldownUntilMs > now) {
-            return new Lyrics(uri, LyricsStatus.ERROR, false, List.of(), List.of(),
-                    "Better Lyrics временно ограничил запросы");
-        }
-        String query = "s=" + encodeQuery(title)
-                + "&a=" + encodeQuery(artist)
-                + "&al=" + encodeQuery(album)
-                + "&d=" + durationSeconds;
-        URI endpoint = URI.create("https://api.betterlyrics.org/kugou/getLyrics?" + query);
-        HttpRequest request = HttpRequest.newBuilder(endpoint)
-                .timeout(Duration.ofMillis(LYRICS_PROVIDER_TIMEOUT_MS))
-                .header("Accept", "application/json")
-                .header("User-Agent", "SpotifyPanelMod/1.0 (Better Lyrics integration)")
-                .GET().build();
-        HttpResponse<String> response = Net.http().send(request, HttpResponse.BodyHandlers.ofString());
-        if (response.statusCode() == 429 || response.statusCode() == 503) {
-            long delay = Net.retryAfterDelayMillis(response.headers().firstValue("Retry-After").orElse(""),
-                    15_000L, 300_000L);
-            betterLyricsCooldownUntilMs = Math.max(betterLyricsCooldownUntilMs,
-                    System.currentTimeMillis() + delay);
-            return new Lyrics(uri, LyricsStatus.ERROR, false, List.of(), List.of(),
-                    "Better Lyrics временно ограничил запросы");
-        }
-        if (response.statusCode() == 404) {
-            return new Lyrics(uri, LyricsStatus.NOT_FOUND, false, List.of(), List.of(),
-                    "Better Lyrics не нашёл текст");
-        }
-        if (response.statusCode() == 401) {
-            return new Lyrics(uri, LyricsStatus.ERROR, false, List.of(), List.of(),
-                    "Better Lyrics: HTTP 401 (источник временно отклонил запрос)");
-        }
-        if (response.statusCode() != 200) {
-            return new Lyrics(uri, LyricsStatus.ERROR, false, List.of(), List.of(),
-                    "Better Lyrics: HTTP " + response.statusCode());
-        }
-        JsonElement parsed = JsonParser.parseString(response.body());
-        if (!parsed.isJsonObject()) return new Lyrics(uri, LyricsStatus.NOT_FOUND, false,
-                List.of(), List.of(), "Better Lyrics вернул пустой ответ");
-        JsonObject root = parsed.getAsJsonObject();
-        String lrc = str(root, "lyrics");
-        if (lrc.isBlank()) lrc = str(root, "lrc");
-        String returnedTitle = extractLrcTag(lrc, "ti");
-        String returnedArtist = extractLrcTag(lrc, "ar");
-        if ((!returnedTitle.isBlank() && !sameTrackTitle(title, returnedTitle))
-                || (!returnedArtist.isBlank() && !sameTrackArtist(artist, returnedArtist))) {
-            LOG.debug("Rejected Better Lyrics/Kugou result because its available LRC title/artist tags do not match");
-            return new Lyrics(uri, LyricsStatus.NOT_FOUND, false, List.of(), List.of(),
-                    "Better Lyrics вернул текст другого трека; совпадение отклонено");
-        }
-        LrcResult result = parseLrc(lrc);
-        if (result.syncedLines().isEmpty()) {
-            return new Lyrics(uri, LyricsStatus.NOT_FOUND, false, List.of(), List.of(),
-                    "Better Lyrics не нашёл синхронизированный текст");
-        }
-        return new Lyrics(uri, LyricsStatus.FOUND, false,
-                List.of(), result.syncedLines(), "Better Lyrics / Kugou");
-    }
-
-    private record LrcResult(List<LyricLine> syncedLines) {}
-
-    private static LrcResult parseLrc(String lrc) {
-        if (lrc == null || lrc.isBlank()) return new LrcResult(List.of());
-        Pattern timestamp = Pattern.compile("\\[(\\d{1,2}):(\\d{2})(?:[.:](\\d{1,3}))?\\]");
-        List<LyricLine> timed = new ArrayList<>();
-        for (String raw : lrc.replace("\r", "").split("\n")) {
-            Matcher matcher = timestamp.matcher(raw);
-            List<Long> times = new ArrayList<>();
-            int lastEnd = -1;
-            while (matcher.find()) {
-                try {
-                    long minutes = Long.parseLong(matcher.group(1));
-                    long seconds = Long.parseLong(matcher.group(2));
-                    String fraction = matcher.group(3);
-                    long fractionMs = 0;
-                    if (fraction != null) {
-                        fractionMs = Long.parseLong(fraction);
-                        if (fraction.length() == 1) fractionMs *= 100;
-                        else if (fraction.length() == 2) fractionMs *= 10;
-                    }
-                    times.add(minutes * 60_000L + seconds * 1_000L + fractionMs);
-                    lastEnd = matcher.end();
-                } catch (NumberFormatException ignored) {}
-            }
-            String text = (lastEnd >= 0 ? raw.substring(lastEnd) : raw).strip();
-            if (text.isEmpty() || text.startsWith("[ar:") || text.startsWith("[ti:")
-                    || text.startsWith("[al:") || text.startsWith("[by:")
-                    || text.startsWith("[offset:") || text.startsWith("[length:")) continue;
-            // Untimed lines are intentionally ignored.
-            for (long time : times) timed.add(new LyricLine(time, text));
-        }
-        timed.sort(java.util.Comparator.comparingLong(LyricLine::timeMs));
-        return new LrcResult(timed);
-    }
-
-    private static List<LyricLine> parseTtmlTimedLines(String ttml) {
-        if (ttml == null || ttml.isBlank()) return List.of();
-
-        try {
-            DocumentBuilderFactory factory = DocumentBuilderFactory.newInstance();
-            factory.setNamespaceAware(true);
-            factory.setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true);
-            factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
-            factory.setFeature("http://xml.org/sax/features/external-general-entities", false);
-            factory.setFeature("http://xml.org/sax/features/external-parameter-entities", false);
-            factory.setXIncludeAware(false);
-            factory.setExpandEntityReferences(false);
-            factory.setAttribute(XMLConstants.ACCESS_EXTERNAL_DTD, "");
-            factory.setAttribute(XMLConstants.ACCESS_EXTERNAL_SCHEMA, "");
-
-            var builder = factory.newDocumentBuilder();
-            builder.setEntityResolver((publicId, systemId) -> new InputSource(new StringReader("")));
-            var document = builder.parse(new InputSource(new StringReader(ttml)));
-            NodeList paragraphs = document.getElementsByTagNameNS("*", "p");
-            if (paragraphs.getLength() == 0) paragraphs = document.getElementsByTagName("p");
-
-            List<LyricLine> timed = new ArrayList<>();
-            for (int i = 0; i < paragraphs.getLength(); i++) {
-                if (!(paragraphs.item(i) instanceof Element paragraph)) continue;
-                String lineText = paragraph.getTextContent().replaceAll("\\s+", " ").trim();
-                if (lineText.isEmpty()) continue;
-
-                long startMs = parseTtmlTimestamp(paragraph.getAttribute("begin"));
-                if (startMs < 0L) {
-                    NodeList spans = paragraph.getElementsByTagNameNS("*", "span");
-                    for (int j = 0; j < spans.getLength(); j++) {
-                        if (spans.item(j) instanceof Element span) {
-                            startMs = parseTtmlTimestamp(span.getAttribute("begin"));
-                            if (startMs >= 0L) break;
-                        }
-                    }
-                }
-                if (startMs >= 0L) timed.add(new LyricLine(startMs, lineText));
-            }
-
-            if (timed.isEmpty() && paragraphs.getLength() == 0) {
-                NodeList spans = document.getElementsByTagNameNS("*", "span");
-                if (spans.getLength() == 0) spans = document.getElementsByTagName("span");
-                for (int i = 0; i < spans.getLength(); i++) {
-                    if (!(spans.item(i) instanceof Element span)) continue;
-                    String lineText = span.getTextContent().replaceAll("\\s+", " ").trim();
-                    long startMs = parseTtmlTimestamp(span.getAttribute("begin"));
-                    if (!lineText.isEmpty() && startMs >= 0L) {
-                        timed.add(new LyricLine(startMs, lineText));
-                    }
-                }
-            }
-
-            timed.sort(java.util.Comparator.comparingLong(LyricLine::timeMs));
-            return timed;
-        } catch (Exception malformedTtml) {
-            LOG.debug("Could not parse Better Lyrics TTML response", malformedTtml);
-            return List.of();
-        }
-    }
-
-    private static long parseTtmlTimestamp(String value) {
-        if (value == null || value.isBlank()) return -1L;
-        String timestamp = value.trim();
-
-        Matcher clock = Pattern.compile("^(?:(\\d+):)?(\\d{2}):(\\d{2})(?:\\.(\\d+))?$")
-                .matcher(timestamp);
-        try {
-            if (clock.matches()) {
-                long hours = clock.group(1) == null ? 0L : Long.parseLong(clock.group(1));
-                long minutes = Long.parseLong(clock.group(2));
-                long seconds = Long.parseLong(clock.group(3));
-                String fraction = clock.group(4);
-                long fractionMs = 0L;
-                if (fraction != null) {
-                    fractionMs = Long.parseLong((fraction + "000").substring(0, 3));
-                }
-                return ((hours * 60L + minutes) * 60L + seconds) * 1_000L + fractionMs;
-            }
-
-            Matcher offset = Pattern.compile("^([0-9]+(?:\\.[0-9]+)?)(ms|s|m|h)$",
-                    Pattern.CASE_INSENSITIVE).matcher(timestamp);
-            if (offset.matches()) {
-                double amount = Double.parseDouble(offset.group(1));
-                double multiplier = switch (offset.group(2).toLowerCase(java.util.Locale.ROOT)) {
-                    case "ms" -> 1.0d;
-                    case "s" -> 1_000.0d;
-                    case "m" -> 60_000.0d;
-                    case "h" -> 3_600_000.0d;
-                    default -> 1.0d;
-                };
-                double result = amount * multiplier;
-                return Double.isFinite(result) && result >= 0.0d ? Math.round(result) : -1L;
-            }
-        } catch (NumberFormatException ignored) {
-            return -1L;
-        }
-        return -1L;
-    }
-
-    private static List<LyricLine> parseLyricaTimedLines(JsonObject data) {
-        List<LyricLine> lines = new ArrayList<>();
-        JsonElement array = data.get("timed_lyrics");
-        if (array == null || !array.isJsonArray()) return lines;
-        for (JsonElement element : array.getAsJsonArray()) {
-            if (!element.isJsonObject()) continue;
-            JsonObject line = element.getAsJsonObject();
-            String text = str(line, "text").strip();
-            if (text.isEmpty()) continue;
-            long start = firstLong(line, "start_time", "startTimeMs", "start");
-            if (start < 0) continue;
-            lines.add(new LyricLine(start, text));
-        }
-        lines.sort(java.util.Comparator.comparingLong(LyricLine::timeMs));
-        return lines;
-    }
-
-    private static long firstLong(JsonObject object, String... keys) {
-        for (String key : keys) {
-            JsonElement value = object.get(key);
-            if (value == null || value.isJsonNull()) continue;
-            try { return Math.max(0L, Math.round(value.getAsDouble())); }
-            catch (RuntimeException ignored) {}
-        }
-        return -1L;
-    }
-
-    /** Fetch and normalize LiriQo's multi-provider response. */
-    private Lyrics fetchLyricsFromLiriQo(String uri, String title, String artist,
-                                         String album, long durationSeconds, String isrc,
-                                         boolean fullSearch) throws Exception {
-        String query = "title=" + encodeQuery(title)
-                + "&artist=" + encodeQuery(artist)
-                + "&duration=" + durationSeconds;
-        if (!album.isEmpty()) query += "&album=" + encodeQuery(album);
-        if (isrc != null && !isrc.isBlank()) query += "&isrc=" + encodeQuery(isrc);
-        query += fullSearch ? "&full=1" : "&fast=1";
-        URI endpoint = URI.create("https://api.liriqo-alfarrizi.my.id/v1/lyrics?" + query);
-        HttpRequest request = HttpRequest.newBuilder(endpoint)
-                .timeout(Duration.ofMillis(fullSearch
-                        ? LYRICS_PROVIDER_TIMEOUT_MS : LYRICS_FAST_PASS_TIMEOUT_MS))
-                .header("Accept", "application/json")
-                .header("User-Agent", "SpotifyPanelMod/1.0 (LiriQo lyrics integration)")
-                .GET().build();
-
-        HttpResponse<String> response = Net.http().send(request, HttpResponse.BodyHandlers.ofString());
-        if (response.statusCode() == 429 || response.statusCode() == 503) {
-            long retryDelayMs = Net.retryAfterDelayMillis(
-                    response.headers().firstValue("Retry-After").orElse(""), 5_000L, 300_000L);
-            liriqoCooldownUntilMs = Math.max(liriqoCooldownUntilMs,
-                    System.currentTimeMillis() + Math.max(1_000L, retryDelayMs));
-            return new Lyrics(uri, LyricsStatus.ERROR, false, List.of(), List.of(),
-                    "LiriQo временно ограничил запросы. Повтори позже");
-        }
-        if (response.statusCode() == 404) {
-            return new Lyrics(uri, LyricsStatus.NOT_FOUND, false, List.of(), List.of(),
-                    "Текст для этого трека не найден в LiriQo");
-        }
-        if (response.statusCode() == 403) {
-            return new Lyrics(uri, LyricsStatus.ERROR, false, List.of(), List.of(),
-                    "LiriQo отклонил запрос");
-        }
-        if (response.statusCode() != 200) {
-            return new Lyrics(uri, LyricsStatus.ERROR, false, List.of(), List.of(),
-                    "LiriQo: HTTP " + response.statusCode());
-        }
-
-        JsonElement rootElement = JsonParser.parseString(response.body());
-        if (!rootElement.isJsonObject()) {
-            return new Lyrics(uri, LyricsStatus.NOT_FOUND, false, List.of(), List.of(),
-                    "LiriQo вернул пустой ответ");
-        }
-        JsonObject root = rootElement.getAsJsonObject();
-        if (root.has("error") && !root.get("error").isJsonNull()) {
-            JsonElement error = root.get("error");
-            String message = error.isJsonObject()
-                    ? str(error.getAsJsonObject(), "message")
-                    : (error.isJsonPrimitive() ? error.getAsString() : "");
-            if (!message.isBlank()) {
-                return new Lyrics(uri, LyricsStatus.ERROR, false, List.of(), List.of(),
-                        "LiriQo: " + message);
-            }
-        }
-
-        JsonObject responseMetadata = root.has("metadata") && root.get("metadata").isJsonObject()
-                ? root.getAsJsonObject("metadata") : null;
-        JsonObject primary = root.has("primary") && root.get("primary").isJsonObject()
-                ? root.getAsJsonObject("primary") : null;
-        List<JsonObject> candidates = new ArrayList<>();
-        if (primary != null) candidates.add(primary);
-        // LiriQo returns provider candidates in ranked order. The selected primary can
-        // be plain-only while another provider in tracks[] has usable timestamps.
-        if (root.has("tracks") && root.get("tracks").isJsonArray()) {
-            for (JsonElement candidate : root.getAsJsonArray("tracks")) {
-                if (candidate != null && candidate.isJsonObject()) {
-                    JsonObject object = candidate.getAsJsonObject();
-                    if (object != primary) candidates.add(object);
-                }
-            }
-        }
-        if (candidates.isEmpty()) {
-            return new Lyrics(uri, LyricsStatus.NOT_FOUND, false, List.of(), List.of(),
-                    "Текст для этого трека не найден в LiriQo");
-        }
-
-        // LiriQo may return several candidates. Select only one with real timed[] rows;
-        // a plain-only primary candidate must never block a synced candidate or win.
-        JsonObject selected = null;
-        List<LyricLine> selectedTimed = List.of();
-        JsonObject instrumentalCandidate = null;
-        for (JsonObject candidate : candidates) {
-            JsonObject candidateMetadata = candidate.has("metadata") && candidate.get("metadata").isJsonObject()
-                    ? candidate.getAsJsonObject("metadata") : candidate;
-            String candidateTitle = firstNonBlank(
-                    metadataText(candidateMetadata, "title", "song", "track"),
-                    metadataText(responseMetadata, "title", "song", "track"));
-            String candidateArtist = firstNonBlank(
-                    metadataText(candidateMetadata, "artist", "artists", "artist_name"),
-                    metadataText(responseMetadata, "artist", "artists", "artist_name"));
-            long candidateDurationMs = metadataDurationMs(candidateMetadata);
-            if (candidateDurationMs <= 0L) candidateDurationMs = metadataDurationMs(responseMetadata);
-            String candidateIsrc = str(candidateMetadata, "isrc");
-            if (candidateIsrc.isBlank() && candidate == primary && responseMetadata != null) {
-                candidateIsrc = str(responseMetadata, "isrc");
-            }
-            boolean exactIsrc = !isrc.isBlank() && !candidateIsrc.isBlank()
-                    && isrc.equalsIgnoreCase(candidateIsrc);
-            if (!candidateIsrc.isBlank() && !isrc.isBlank() && !exactIsrc) {
-                LOG.debug("Rejected LiriQo candidate with a different ISRC for {} / {}", title, artist);
-                continue;
-            }
-
-            if (!exactIsrc && !matchesTrackMetadata(title, artist, durationSeconds * 1000L,
-                    candidateTitle, candidateArtist, candidateDurationMs)) {
-                LOG.debug("Rejected LiriQo candidate with mismatched metadata for {} / {}",
-                        title, artist);
-                continue;
-            }
-
-            List<LyricLine> timed = parseLiriQoTimedLines(candidate);
-            if (!timed.isEmpty()) {
-                selected = candidate;
-                selectedTimed = timed;
-                break;
-            }
-            if (instrumentalCandidate == null
-                    && (bool(candidate, "instrumental") || bool(candidate, "isInstrumental"))) {
-                instrumentalCandidate = candidate;
-            }
-        }
-        if (selected == null) {
-            if (instrumentalCandidate != null) {
-                return new Lyrics(uri, LyricsStatus.INSTRUMENTAL, true, List.of(), List.of(),
-                        "Инструментальная композиция");
-            }
-            return new Lyrics(uri, LyricsStatus.NOT_FOUND, false, List.of(), List.of(),
-                    "LiriQo не нашёл синхронизированный текст");
-        }
-
-        return new Lyrics(uri, LyricsStatus.FOUND, false, List.of(), selectedTimed, "LiriQo");
-    }
-
-    private static List<LyricLine> parseLiriQoTimedLines(JsonObject candidate) {
-        List<LyricLine> lines = new ArrayList<>();
-        if (candidate == null || !candidate.has("timed") || !candidate.get("timed").isJsonArray()) {
-            return lines;
-        }
-        for (JsonElement lineElement : candidate.getAsJsonArray("timed")) {
-            if (lineElement == null || !lineElement.isJsonObject()) continue;
-            JsonObject line = lineElement.getAsJsonObject();
-            if (bool(line, "isInstrumental")) continue;
-            String text = str(line, "text").strip();
-            if (text.isEmpty() || !line.has("start") || line.get("start").isJsonNull()) continue;
-            try {
-                // LiriQo normalized timed[].start values are absolute milliseconds.
-                long startMs = Math.max(0L, Math.round(line.get("start").getAsDouble()));
-                lines.add(new LyricLine(startMs, text));
-            } catch (RuntimeException malformedTime) {
-                // Ignore malformed individual lines without discarding valid neighbors.
-            }
-        }
-        lines.sort(java.util.Comparator.comparingLong(LyricLine::timeMs));
-        return lines;
-    }
-
-
-    private static boolean matchesTrackMetadata(String expectedTitle, String expectedArtist,
-                                                 long expectedDurationMs, JsonObject metadata) {
-        if (metadata == null) return false;
-        return matchesTrackMetadata(expectedTitle, expectedArtist, expectedDurationMs,
-                metadataText(metadata, "title", "song", "track"),
-                metadataText(metadata, "artist", "artists", "artist_name"),
-                metadataDurationMs(metadata));
-    }
-
-    private static boolean matchesTrackMetadata(String expectedTitle, String expectedArtist,
-                                                 long expectedDurationMs, String returnedTitle,
-                                                 String returnedArtist, long returnedDurationMs) {
-        if (expectedTitle == null || expectedTitle.isBlank()
-                || expectedArtist == null || expectedArtist.isBlank()
-                || returnedTitle == null || returnedTitle.isBlank()
-                || returnedArtist == null || returnedArtist.isBlank()) {
-            return false;
-        }
-        if (!sameTrackTitle(expectedTitle, returnedTitle)
-                || !sameTrackArtist(expectedArtist, returnedArtist)) {
-            return false;
-        }
-        if (expectedDurationMs > 0L && returnedDurationMs > 0L) {
-            long toleranceMs = Math.max(5_000L, Math.round(expectedDurationMs * 0.04d));
-            if (Math.abs(expectedDurationMs - returnedDurationMs) > toleranceMs) return false;
-        }
-        return true;
-    }
-
-    private static String metadataText(JsonObject object, String... keys) {
-        if (object == null) return "";
-        for (String key : keys) {
-            JsonElement value = object.get(key);
-            if (value == null || value.isJsonNull()) continue;
-            if (value.isJsonPrimitive()) {
-                String text = value.getAsString().trim();
-                if (!text.isEmpty()) return text;
-            } else if (value.isJsonArray()) {
-                List<String> names = new ArrayList<>();
-                for (JsonElement element : value.getAsJsonArray()) {
-                    if (element == null || element.isJsonNull()) continue;
-                    String name = "";
-                    if (element.isJsonPrimitive()) name = element.getAsString().trim();
-                    else if (element.isJsonObject()) {
-                        name = metadataText(element.getAsJsonObject(), "name", "artist", "title");
-                    }
-                    if (!name.isBlank()) names.add(name);
-                }
-                if (!names.isEmpty()) return String.join(", ", names);
-            } else if (value.isJsonObject()) {
-                String nested = metadataText(value.getAsJsonObject(), "name", "artist", "title");
-                if (!nested.isBlank()) return nested;
-            }
-        }
-        return "";
-    }
-
-    private static long metadataDurationMs(JsonObject object) {
-        if (object == null) return 0L;
-        for (String key : new String[]{"duration_ms", "durationMs", "duration"}) {
-            JsonElement value = object.get(key);
-            if (value == null || value.isJsonNull() || !value.isJsonPrimitive()) continue;
-            try {
-                String raw = value.getAsString().trim();
-                if (raw.isEmpty()) continue;
-                if (raw.contains(":")) {
-                    String[] parts = raw.split(":");
-                    long seconds = 0L;
-                    for (String part : parts) seconds = seconds * 60L + Long.parseLong(part);
-                    return seconds * 1000L;
-                }
-                double number = Double.parseDouble(raw);
-                if (!Double.isFinite(number) || number <= 0d) continue;
-                boolean explicitlyMs = key.endsWith("_ms") || key.endsWith("Ms");
-                return Math.round(explicitlyMs || number > 10_000d ? number : number * 1000d);
-            } catch (RuntimeException ignored) {
-                // Try another documented duration field.
-            }
-        }
-        return 0L;
-    }
-
-    private static String firstNonBlank(String first, String second) {
-        return first != null && !first.isBlank() ? first : (second == null ? "" : second);
-    }
-
-    private static String extractLrcTag(String lrc, String tag) {
-        if (lrc == null || lrc.isBlank()) return "";
-        Matcher matcher = Pattern.compile("(?i)\\[" + Pattern.quote(tag) + ":([^\\]]*)\\]").matcher(lrc);
-        return matcher.find() ? matcher.group(1).trim() : "";
-    }
-
-    private static boolean sameTrackTitle(String expected, String actual) {
-        Set<String> expectedForms = comparisonForms(expected);
-        Set<String> actualForms = comparisonForms(actual);
-        for (String left : expectedForms) {
-            for (String right : actualForms) {
-                if (left.equals(right)) return true;
-                // Do not accept extra title tokens such as "remix", "live" or "slowed".
-                if (left.indexOf(' ') >= 0 && right.indexOf(' ') >= 0
-                        && tokenDiceSimilarity(left, right) >= 0.82d) return true;
-            }
-        }
-        return false;
-    }
-
-    private static boolean sameTrackArtist(String expected, String actual) {
-        String[] expectedParts = expected.split("[,&;/]+");
-        String[] actualParts = actual.split("[,&;/]+");
-        for (String expectedPart : expectedParts) {
-            Set<String> expectedForms = comparisonForms(expectedPart);
-            for (String actualPart : actualParts) {
-                Set<String> actualForms = comparisonForms(actualPart);
-                for (String left : expectedForms) {
-                    for (String right : actualForms) {
-                        if (left.equals(right)) return true;
-                        if (editSimilarity(left, right) >= 0.88d) return true;
-                    }
-                }
-            }
-        }
-        return false;
-    }
-
-    private static Set<String> comparisonForms(String value) {
-        Set<String> forms = new HashSet<>();
-        if (value == null || value.isBlank()) return forms;
-        String normalized = Normalizer.normalize(value.toLowerCase(java.util.Locale.ROOT),
-                Normalizer.Form.NFKD).replaceAll("\\p{M}+", "");
-        normalized = normalized.replaceAll("\\b(?:feat(?:uring)?|ft)\\.?\\s+.*$", " ");
-        normalized = normalized.replaceAll("[^\\p{L}\\p{N}]+", " ")
-                .trim().replaceAll("\\s+", " ");
-        if (!normalized.isEmpty()) {
-            forms.add(normalized);
-            String transliterated = transliterateCyrillic(normalized);
-            if (!transliterated.equals(normalized)) forms.add(transliterated);
-        }
-        return forms;
-    }
-
-    private static String transliterateCyrillic(String value) {
-        StringBuilder result = new StringBuilder(value.length() + 8);
-        for (int i = 0; i < value.length(); i++) {
-            char c = value.charAt(i);
-            result.append(switch (c) {
-                case 'а' -> "a"; case 'б' -> "b"; case 'в' -> "v"; case 'г' -> "g";
-                case 'д' -> "d"; case 'е', 'э' -> "e"; case 'ё' -> "yo"; case 'ж' -> "zh";
-                case 'з' -> "z"; case 'и', 'й' -> "i"; case 'к' -> "k"; case 'л' -> "l";
-                case 'м' -> "m"; case 'н' -> "n"; case 'о' -> "o"; case 'п' -> "p";
-                case 'р' -> "r"; case 'с' -> "s"; case 'т' -> "t"; case 'у' -> "u";
-                case 'ф' -> "f"; case 'х' -> "kh"; case 'ц' -> "ts"; case 'ч' -> "ch";
-                case 'ш' -> "sh"; case 'щ' -> "shch"; case 'ъ', 'ь' -> "";
-                case 'ы' -> "y"; case 'ю' -> "yu"; case 'я' -> "ya";
-                case 'і' -> "i"; case 'ї' -> "yi"; case 'є' -> "ye"; case 'ґ' -> "g";
-                default -> String.valueOf(c);
-            });
-        }
-        return result.toString();
-    }
-
-    private static double tokenDiceSimilarity(String first, String second) {
-        Set<String> a = new HashSet<>(List.of(first.split(" ")));
-        Set<String> b = new HashSet<>(List.of(second.split(" ")));
-        if (a.isEmpty() || b.isEmpty()) return 0d;
-        int common = 0;
-        for (String token : a) if (b.contains(token)) common++;
-        return (2d * common) / (a.size() + b.size());
-    }
-
-    private static double editSimilarity(String first, String second) {
-        if (first.equals(second)) return 1d;
-        int max = Math.max(first.length(), second.length());
-        if (max == 0) return 1d;
-        int[] previous = new int[second.length() + 1];
-        int[] current = new int[second.length() + 1];
-        for (int j = 0; j <= second.length(); j++) previous[j] = j;
-        for (int i = 1; i <= first.length(); i++) {
-            current[0] = i;
-            for (int j = 1; j <= second.length(); j++) {
-                int cost = first.charAt(i - 1) == second.charAt(j - 1) ? 0 : 1;
-                current[j] = Math.min(Math.min(current[j - 1] + 1, previous[j] + 1),
-                        previous[j - 1] + cost);
-            }
-            int[] swap = previous;
-            previous = current;
-            current = swap;
-        }
-        return 1d - ((double) previous[second.length()] / max);
     }
 
     private static String encodeQuery(String value) {
@@ -2117,7 +1189,7 @@ public final class SpotifyClient {
     /** Перезагрузить все разделы медиатеки после авторизации или изменения списка. */
     public void reloadPlaylists() {
         // Re-authentication or explicit library commands should observe the latest server state.
-        libraryHttpCache.clear();
+        api.clearLibraryCache();
         playlistSnapshotIds.clear();
         loadedPlaylistSnapshotIds.clear();
         itemsTime.keySet().removeIf(key -> key.startsWith("playlist:"));
@@ -2149,64 +1221,7 @@ public final class SpotifyClient {
     }
 
     private static String apiMessage(String body) {
-        try {
-            JsonObject o = JsonParser.parseString(body).getAsJsonObject();
-            if (o.has("error") && o.get("error").isJsonObject()) return str(o.getAsJsonObject("error"), "message");
-            if (o.has("error_description")) return str(o, "error_description");
-        } catch (Exception ignored) {}
-        return "";
-    }
-
-    private record PageData(List<JsonObject> objects, int total) {}
-
-    /** Offset pagination used by Spotify's saved albums/tracks/shows/episodes/audiobooks endpoints. */
-    private PageData fetchOffsetPages(String endpoint) throws Exception {
-        List<JsonObject> out = new ArrayList<>();
-        int offset = 0;
-        int total = 0;
-        boolean first = true;
-        while (offset < 1000) {
-            String separator = endpoint.contains("?") ? "&" : "?";
-            HttpResponse<String> r = send("GET", endpoint + separator + "limit=50&offset=" + offset, null);
-            if (r.statusCode() != 200) {
-                if (r.statusCode() == 429) {
-                    long delay = Net.retryAfterDelayMillis(
-                            r.headers().firstValue("Retry-After").orElse(""), 5_000L, 5 * 60_000L);
-                    retryAfterMs = Math.max(retryAfterMs, delay);
-                }
-                if (r.statusCode() == 401) auth.invalidate();
-                throw new IOException("HTTP " + r.statusCode() + (apiMessage(r.body()).isEmpty() ? "" : ": " + apiMessage(r.body())));
-            }
-            JsonObject page = JsonParser.parseString(r.body()).getAsJsonObject();
-            if (first) { total = (int) lng(page, "total"); first = false; }
-            JsonArray arr = page.has("items") && page.get("items").isJsonArray() ? page.getAsJsonArray("items") : new JsonArray();
-            int got = 0;
-            for (JsonElement el : arr) {
-                got++;
-                if (el.isJsonObject()) out.add(el.getAsJsonObject());
-            }
-            boolean hasNext = page.has("next") && !page.get("next").isJsonNull();
-            if (!hasNext || got == 0) break;
-            offset += got;
-        }
-        return new PageData(out, total);
-    }
-
-    /** Fetch only the newest 50 saved tracks for lightweight near-live synchronization. */
-    private PageData fetchFirstPage(String endpoint) throws Exception {
-        String separator = endpoint.contains("?") ? "&" : "?";
-        HttpResponse<String> response = send("GET", endpoint + separator + "limit=50&offset=0", null);
-        if (response.statusCode() != 200) {
-            if (response.statusCode() == 401) auth.invalidate();
-            throw new IOException("HTTP " + response.statusCode()
-                    + (apiMessage(response.body()).isEmpty() ? "" : ": " + apiMessage(response.body())));
-        }
-        JsonObject page = JsonParser.parseString(response.body()).getAsJsonObject();
-        List<JsonObject> objects = new ArrayList<>();
-        JsonArray array = page.has("items") && page.get("items").isJsonArray()
-                ? page.getAsJsonArray("items") : new JsonArray();
-        for (JsonElement element : array) if (element.isJsonObject()) objects.add(element.getAsJsonObject());
-        return new PageData(objects, (int) lng(page, "total"));
+        return SpotifyApi.apiMessage(body);
     }
 
     private void refreshVisibleCoreLibrary() {
@@ -2216,7 +1231,7 @@ public final class SpotifyClient {
     private void refreshVisibleCoreLibrary(boolean immediate) {
         long refreshStartedAt = System.currentTimeMillis();
         if (!auth.isLoggedIn() || SpotifyPanelMod.config == null || !SpotifyPanelMod.config.visible
-                || visibleSelection == null || playlistsLoading.get() || refreshStartedAt < apiCooldownUntilMs
+                || visibleSelection == null || playlistsLoading.get() || refreshStartedAt < api.cooldownUntilMs()
                 || (immediate && refreshStartedAt - lastCoreLibraryRefreshAtMs < 5_000L)
                 || (!immediate && refreshStartedAt - lastCoreLibraryRefreshAtMs < CORE_LIBRARY_REFRESH_INTERVAL_MS)
                 || !coreLibraryLoading.compareAndSet(false, true)) return;
@@ -2224,9 +1239,9 @@ public final class SpotifyClient {
             // A full first-time load is already in progress; let it populate all categories.
             if (library.isEmpty()) return;
 
-            PageData playlistPage = fetchOffsetPages("/me/playlists");
-            PageData albumPage = fetchOffsetPages("/me/albums");
-            PageData likedPage = fetchFirstPage("/me/tracks");
+            SpotifyLibraryApi.PageData playlistPage = libraryApi.fetchOffsetPages("/me/playlists");
+            SpotifyLibraryApi.PageData albumPage = libraryApi.fetchOffsetPages("/me/albums");
+            SpotifyLibraryApi.PageData likedPage = libraryApi.fetchFirstPage("/me/tracks");
 
             List<LibraryEntry> freshPlaylists = new ArrayList<>();
             List<Playlist> freshPlaylistOnly = new ArrayList<>();
@@ -2324,8 +1339,7 @@ public final class SpotifyClient {
         String previous = playlistSnapshotIds.put(playlistId, snapshotId);
         if (previous == null || !previous.equals(snapshotId)) {
             itemsTime.remove("playlist:" + playlistId);
-            String itemPathPrefix = "GET /playlists/" + playlistId + "/items";
-            libraryHttpCache.keySet().removeIf(cacheKey -> cacheKey.startsWith(itemPathPrefix));
+            api.invalidatePlaylistItems(playlistId);
         }
     }
 
@@ -2354,37 +1368,6 @@ public final class SpotifyClient {
                 cancelLikedAdvanceTaskLocked(); // the next poll reschedules against the new list
             }
         }
-    }
-
-    private PageData fetchFollowedArtists() throws Exception {
-        List<JsonObject> out = new ArrayList<>();
-        String after = "";
-        int total = 0;
-        boolean first = true;
-        while (out.size() < 1000) {
-            String path = "/me/following?type=artist&limit=50" + (after.isEmpty() ? "" : "&after=" + after);
-            HttpResponse<String> r = send("GET", path, null);
-            if (r.statusCode() != 200) {
-                if (r.statusCode() == 429) {
-                    long delay = Net.retryAfterDelayMillis(
-                            r.headers().firstValue("Retry-After").orElse(""), 5_000L, 5 * 60_000L);
-                    retryAfterMs = Math.max(retryAfterMs, delay);
-                }
-                if (r.statusCode() == 401) auth.invalidate();
-                throw new IOException("HTTP " + r.statusCode() + (apiMessage(r.body()).isEmpty() ? "" : ": " + apiMessage(r.body())));
-            }
-            JsonObject root = JsonParser.parseString(r.body()).getAsJsonObject();
-            JsonObject artists = root.has("artists") && root.get("artists").isJsonObject() ? root.getAsJsonObject("artists") : new JsonObject();
-            if (first) { total = (int) lng(artists, "total"); first = false; }
-            JsonArray arr = artists.has("items") && artists.get("items").isJsonArray() ? artists.getAsJsonArray("items") : new JsonArray();
-            int got = 0;
-            for (JsonElement el : arr) { got++; if (el.isJsonObject()) out.add(el.getAsJsonObject()); }
-            JsonObject cursors = artists.has("cursors") && artists.get("cursors").isJsonObject() ? artists.getAsJsonObject("cursors") : new JsonObject();
-            String nextAfter = str(cursors, "after");
-            if (got == 0 || nextAfter.isEmpty() || nextAfter.equals(after)) break;
-            after = nextAfter;
-        }
-        return new PageData(out, total);
     }
 
     private Playlist parsePlaylist(JsonObject p) {
@@ -2482,7 +1465,7 @@ public final class SpotifyClient {
 
         // Regular and private/collaborative playlists.
         try {
-            PageData page = fetchOffsetPages("/me/playlists");
+            SpotifyLibraryApi.PageData page = libraryApi.fetchOffsetPages("/me/playlists");
             for (JsonObject obj : page.objects()) {
                 Playlist p = parsePlaylist(obj);
                 if (p != null && seen.add("playlist:" + p.id())) {
@@ -2496,15 +1479,15 @@ public final class SpotifyClient {
             if (retryAfterMs > 0) {
                 // Spotify applies a shared API rate limit. Stop this refresh immediately
                 // instead of hammering every remaining library endpoint with HTTP 429.
-                playlistsError = "Spotify ограничил запросы (HTTP 429). Медиатека сохранена; повторная загрузка будет позже.";
-                SpotifyPanelMod.say(playlistsError + " Подожди и не запускай /spotify login повторно.");
+                playlistsError = api.cooldownMessage() + " Медиатека сохранена; повторная загрузка будет позже.";
+                SpotifyPanelMod.say(playlistsError);
                 return;
             }
         }
 
         // Saved albums.
         try {
-            PageData page = fetchOffsetPages("/me/albums");
+            SpotifyLibraryApi.PageData page = libraryApi.fetchOffsetPages("/me/albums");
             for (JsonObject wrapper : page.objects()) {
                 LibraryEntry entry = albumEntry(nested(wrapper, "album"));
                 if (entry != null && seen.add(entry.key())) all.add(entry);
@@ -2514,15 +1497,15 @@ public final class SpotifyClient {
             if (retryAfterMs > 0) {
                 // Spotify applies a shared API rate limit. Stop this refresh immediately
                 // instead of hammering every remaining library endpoint with HTTP 429.
-                playlistsError = "Spotify ограничил запросы (HTTP 429). Медиатека сохранена; повторная загрузка будет позже.";
-                SpotifyPanelMod.say(playlistsError + " Подожди и не запускай /spotify login повторно.");
+                playlistsError = api.cooldownMessage() + " Медиатека сохранена; повторная загрузка будет позже.";
+                SpotifyPanelMod.say(playlistsError);
                 return;
             }
         }
 
         // Followed artists (cursor pagination rather than offset pagination).
         try {
-            PageData page = fetchFollowedArtists();
+            SpotifyLibraryApi.PageData page = libraryApi.fetchFollowedArtists();
             for (JsonObject obj : page.objects()) {
                 LibraryEntry entry = artistEntry(obj);
                 if (entry != null && seen.add(entry.key())) all.add(entry);
@@ -2532,15 +1515,15 @@ public final class SpotifyClient {
             if (retryAfterMs > 0) {
                 // Spotify applies a shared API rate limit. Stop this refresh immediately
                 // instead of hammering every remaining library endpoint with HTTP 429.
-                playlistsError = "Spotify ограничил запросы (HTTP 429). Медиатека сохранена; повторная загрузка будет позже.";
-                SpotifyPanelMod.say(playlistsError + " Подожди и не запускай /spotify login повторно.");
+                playlistsError = api.cooldownMessage() + " Медиатека сохранена; повторная загрузка будет позже.";
+                SpotifyPanelMod.say(playlistsError);
                 return;
             }
         }
 
         // Liked songs are a synthetic collection backed by /me/tracks.
         try {
-            PageData page = fetchOffsetPages("/me/tracks");
+            SpotifyLibraryApi.PageData page = libraryApi.fetchOffsetPages("/me/tracks");
             List<Item> liked = new ArrayList<>();
             String cover = "";
             for (JsonObject wrapper : page.objects()) {
@@ -2557,15 +1540,15 @@ public final class SpotifyClient {
             if (retryAfterMs > 0) {
                 // Spotify applies a shared API rate limit. Stop this refresh immediately
                 // instead of hammering every remaining library endpoint with HTTP 429.
-                playlistsError = "Spotify ограничил запросы (HTTP 429). Медиатека сохранена; повторная загрузка будет позже.";
-                SpotifyPanelMod.say(playlistsError + " Подожди и не запускай /spotify login повторно.");
+                playlistsError = api.cooldownMessage() + " Медиатека сохранена; повторная загрузка будет позже.";
+                SpotifyPanelMod.say(playlistsError);
                 return;
             }
         }
 
         // Saved podcast shows.
         try {
-            PageData page = fetchOffsetPages("/me/shows");
+            SpotifyLibraryApi.PageData page = libraryApi.fetchOffsetPages("/me/shows");
             for (JsonObject wrapper : page.objects()) {
                 LibraryEntry entry = showEntry(nested(wrapper, "show"));
                 if (entry != null && seen.add(entry.key())) all.add(entry);
@@ -2575,15 +1558,15 @@ public final class SpotifyClient {
             if (retryAfterMs > 0) {
                 // Spotify applies a shared API rate limit. Stop this refresh immediately
                 // instead of hammering every remaining library endpoint with HTTP 429.
-                playlistsError = "Spotify ограничил запросы (HTTP 429). Медиатека сохранена; повторная загрузка будет позже.";
-                SpotifyPanelMod.say(playlistsError + " Подожди и не запускай /spotify login повторно.");
+                playlistsError = api.cooldownMessage() + " Медиатека сохранена; повторная загрузка будет позже.";
+                SpotifyPanelMod.say(playlistsError);
                 return;
             }
         }
 
         // Saved episodes as a single collection.
         try {
-            PageData page = fetchOffsetPages("/me/episodes");
+            SpotifyLibraryApi.PageData page = libraryApi.fetchOffsetPages("/me/episodes");
             List<Item> savedEpisodes = new ArrayList<>();
             String cover = "";
             for (JsonObject wrapper : page.objects()) {
@@ -2604,15 +1587,15 @@ public final class SpotifyClient {
             if (retryAfterMs > 0) {
                 // Spotify applies a shared API rate limit. Stop this refresh immediately
                 // instead of hammering every remaining library endpoint with HTTP 429.
-                playlistsError = "Spotify ограничил запросы (HTTP 429). Медиатека сохранена; повторная загрузка будет позже.";
-                SpotifyPanelMod.say(playlistsError + " Подожди и не запускай /spotify login повторно.");
+                playlistsError = api.cooldownMessage() + " Медиатека сохранена; повторная загрузка будет позже.";
+                SpotifyPanelMod.say(playlistsError);
                 return;
             }
         }
 
         // Audiobooks.
         try {
-            PageData page = fetchOffsetPages("/me/audiobooks");
+            SpotifyLibraryApi.PageData page = libraryApi.fetchOffsetPages("/me/audiobooks");
             for (JsonObject wrapper : page.objects()) {
                 LibraryEntry entry = audiobookEntry(nested(wrapper, "audiobook"));
                 if (entry != null && seen.add(entry.key())) all.add(entry);
@@ -2622,8 +1605,8 @@ public final class SpotifyClient {
             if (retryAfterMs > 0) {
                 // Spotify applies a shared API rate limit. Stop this refresh immediately
                 // instead of hammering every remaining library endpoint with HTTP 429.
-                playlistsError = "Spotify ограничил запросы (HTTP 429). Медиатека сохранена; повторная загрузка будет позже.";
-                SpotifyPanelMod.say(playlistsError + " Подожди и не запускай /spotify login повторно.");
+                playlistsError = api.cooldownMessage() + " Медиатека сохранена; повторная загрузка будет позже.";
+                SpotifyPanelMod.say(playlistsError);
                 return;
             }
         }
@@ -2755,26 +1738,29 @@ public final class SpotifyClient {
 
         if (shouldStart.get()) {
             exec.submit(() -> {
+                List<Item> loadedItems = null;
                 try {
-                    loadItems(entry, key);
+                    loadedItems = loadItems(entry, key);
                 } catch (Exception e) {
                     itemErrors.put(key, "Содержимое: " + errText(e));
                 } finally {
-                    future.complete(cachedItems(key));
+                    List<Item> cachedResult = cachedItems(key);
+                    future.complete(cachedResult != null ? cachedResult : loadedItems);
                     itemLoads.remove(key, future);
+                    trimItemCache();
                 }
             });
         }
         return future;
     }
 
-    private void loadItems(LibraryEntry entry, String key) throws Exception {
+    private List<Item> loadItems(LibraryEntry entry, String key) throws Exception {
         List<Item> out = new ArrayList<>();
         String playlistSnapshotAtStart = "playlist".equals(entry.kind())
                 ? playlistSnapshotIds.getOrDefault(entry.id(), "") : "";
-        int offset = 0;
+        long offset = 0L;
         boolean failed = false;
-        while (offset < 1000) {
+        while (true) {
             String endpoint;
             switch (entry.kind()) {
                 case "playlist" -> endpoint = "/playlists/" + entry.id() + "/items";
@@ -2784,7 +1770,7 @@ public final class SpotifyClient {
                 case "audiobook" -> endpoint = "/audiobooks/" + entry.id() + "/chapters";
                 default -> {
                     itemErrors.put(key, "Для этого раздела список элементов не поддерживается.");
-                    return;
+                    return null;
                 }
             }
             String separator = endpoint.contains("?") ? "&" : "?";
@@ -2827,9 +1813,9 @@ public final class SpotifyClient {
                 }
             }
             cacheItems(key, new ArrayList<>(out));
-            boolean hasNext = page.has("next") && !page.get("next").isJsonNull();
-            if (!hasNext || got == 0) break;
-            offset += got;
+            long nextOffset = SpotifyPagination.nextOffset(page, offset, got);
+            if (nextOffset < 0L) break;
+            offset = nextOffset;
         }
         if (!failed) {
             cacheItemsAndTimestamp(key, List.copyOf(out));
@@ -2852,6 +1838,7 @@ public final class SpotifyClient {
             // mark the incomplete result as a fresh cache entry.
             cacheItems(key, List.copyOf(out));
         }
+        return failed && out.isEmpty() ? null : List.copyOf(out);
     }
 
     /**
@@ -2986,233 +1973,10 @@ public final class SpotifyClient {
         }
     }
 
-    // ------------------------------------------------------------- covers
-
-    /** Artwork pixels, asynchronously loaded and downsampled. Returns null while the first attempt/retry is pending. */
-    public int[] pixels(String url, int size) {
-        if (url == null || url.isBlank() || size <= 0) return null;
-        // Spotify artwork is served over HTTPS. Ignore malformed/non-web URLs instead of
-        // creating a permanent retry loop for an invalid value from incomplete metadata.
-        if (!url.startsWith("https://") && !url.startsWith("http://")) return null;
-        String key = url + "|" + size;
-        int[] m = mosaics.get(key);
-        if (m != null) return m;
-        int[] raw = rawCache.get(url);
-        if (raw == null) {
-            long now = System.currentTimeMillis();
-            long retryAt = coverRetryAtMs.getOrDefault(url, 0L);
-            if (now >= retryAt && coverLoading.add(url)) {
-                try {
-                    coverExec.execute(() -> loadRaw(url));
-                } catch (RuntimeException rejected) {
-                    coverLoading.remove(url);
-                    LOG.debug("Artwork load could not be queued: {}", url, rejected);
-                }
-            }
-            return null;
-        }
-        m = downsample(RAW, RAW, (x, y) -> raw[y * RAW + x], size);
-        int[] existing = mosaics.putIfAbsent(key, m);
-        return existing != null ? existing : m;
-    }
-
-    /** URLs whose artwork has just become available; consumed by the world-panel renderer. */
-    public List<String> drainCompletedCoverUrls() {
-        List<String> completed = new ArrayList<>();
-        String url;
-        while ((url = completedCoverUrls.poll()) != null) completed.add(url);
-        return completed;
-    }
-
-    /** Returns an artwork-derived accent color for the selected library header. */
-    public int coverAccentColor(String url) {
-        if (url == null || url.isBlank()) return 0xFF52635B;
-        Integer cached = coverAccents.get(url);
-        if (cached != null) return cached;
-        // Also starts the asynchronous artwork download if the cover is not cached yet.
-        pixels(url, 8);
-        int[] raw = rawCache.get(url);
-        if (raw == null) return 0xFF52635B;
-        int accent = extractAccentColor(raw);
-        coverAccents.put(url, accent);
-        return accent;
-    }
-
-    private static int extractAccentColor(int[] pixels) {
-        long allR = 0, allG = 0, allB = 0, allCount = 0;
-        double r = 0, g = 0, b = 0, weightSum = 0;
-        // Sample every fourth pixel. Saturated mid-range pixels get more weight than
-        // white borders, black shadows and nearly-neutral artwork.
-        for (int y = 0; y < RAW; y += 4) {
-            for (int x = 0; x < RAW; x += 4) {
-                int c = pixels[y * RAW + x];
-                int cr = (c >>> 16) & 255;
-                int cg = (c >>> 8) & 255;
-                int cb = c & 255;
-                allR += cr; allG += cg; allB += cb; allCount++;
-
-                int max = Math.max(cr, Math.max(cg, cb));
-                int min = Math.min(cr, Math.min(cg, cb));
-                double saturation = max == 0 ? 0 : (max - min) / (double) max;
-                double luminance = (0.2126 * cr + 0.7152 * cg + 0.0722 * cb) / 255.0;
-                double visibility = 0.30 + 0.70 * (1.0 - Math.abs(luminance - 0.52) / 0.52);
-                double weight = (0.18 + saturation * 2.2) * Math.max(0.20, visibility);
-                if (luminance < 0.035 || luminance > 0.97) weight *= 0.22;
-                r += cr * weight; g += cg * weight; b += cb * weight; weightSum += weight;
-            }
-        }
-        if (weightSum < 1 || allCount == 0) return 0xFF52635B;
-        int rr = (int) Math.round(r / weightSum);
-        int gg = (int) Math.round(g / weightSum);
-        int bb = (int) Math.round(b / weightSum);
-        // If the image is almost entirely monochrome, keep its neutral character.
-        double saturation = Math.max(rr, Math.max(gg, bb)) == 0 ? 0
-                : (Math.max(rr, Math.max(gg, bb)) - Math.min(rr, Math.min(gg, bb)))
-                / (double) Math.max(rr, Math.max(gg, bb));
-        if (saturation < 0.10) {
-            rr = (int) (allR / allCount);
-            gg = (int) (allG / allCount);
-            bb = (int) (allB / allCount);
-        }
-        return 0xFF000000 | (rr << 16) | (gg << 8) | bb;
-    }
-
-    private void loadRaw(String url) {
-        long serverRetryDelayMs = 0L;
-        try {
-            int[] raw = null;
-            boolean loadedFromDisk = false;
-
-            // Disk reads happen only on the artwork worker, never on Minecraft's render thread.
-            if (cacheManager.isEnabled()) {
-                byte[] cachedPng = cacheManager.loadCover(url);
-                if (cachedPng != null) {
-                    raw = decodeAwt(cachedPng);
-                    if (raw == null) raw = decodeNative(cachedPng);
-                    loadedFromDisk = raw != null;
-                    if (raw == null) cacheManager.removeCover(url);
-                }
-            }
-
-            if (raw == null) {
-                HttpRequest req = HttpRequest.newBuilder(URI.create(url)).timeout(Duration.ofSeconds(12)).GET().build();
-                HttpResponse<byte[]> response = Net.http().send(req, HttpResponse.BodyHandlers.ofByteArray());
-                if (response.statusCode() != 200) {
-                    serverRetryDelayMs = Net.retryAfterDelayMillis(
-                            response.headers().firstValue("Retry-After").orElse(""), 0L, 300_000L);
-                    throw new IOException("HTTP " + response.statusCode());
-                }
-                byte[] downloaded = response.body();
-                raw = decodeAwt(downloaded);
-                if (raw == null) raw = decodeNative(downloaded);
-                if (raw == null) throw new IOException("Unsupported or invalid artwork image");
-
-                // Persist only a resized 256x256 PNG, never the original artwork file.
-                if (cacheManager.isEnabled()) {
-                    byte[] resizedPng = encodePng(raw);
-                    cacheManager.storeCover(url, resizedPng);
-                }
-            }
-
-            rawCache.put(url, raw);
-            coverAccents.put(url, extractAccentColor(raw));
-            coverRetryAtMs.remove(url);
-            coverAttempts.remove(url);
-            if (loadedFromDisk) LOG.debug("Loaded temporary artwork from SSD cache: {}", url);
-            // Publish completion only after the pixel cache is visible to readers.
-            completedCoverUrls.add(url);
-        } catch (InterruptedException interrupted) {
-            Thread.currentThread().interrupt();
-        } catch (Exception e) {
-            scheduleCoverRetry(url, e, serverRetryDelayMs);
-        } finally {
-            coverLoading.remove(url);
-        }
-    }
-
-    private static byte[] encodePng(int[] pixels) throws IOException {
-        BufferedImage image = new BufferedImage(RAW, RAW, BufferedImage.TYPE_INT_RGB);
-        image.setRGB(0, 0, RAW, RAW, pixels, 0, RAW);
-        try (ByteArrayOutputStream output = new ByteArrayOutputStream()) {
-            if (!ImageIO.write(image, "png", output)) throw new IOException("PNG encoder is unavailable");
-            return output.toByteArray();
-        }
-    }
-
-    /** Retry forever, but back off to at most once per minute for a persistently bad URL. */
-    private void scheduleCoverRetry(String url, Exception failure, long serverDelayMs) {
-        int attempt = coverAttempts.computeIfAbsent(url, ignored -> new AtomicInteger()).incrementAndGet();
-        long exponentialDelay = Math.min(60_000L, 1_500L << Math.min(6, Math.max(0, attempt - 1)));
-        long delay = Math.min(5 * 60_000L, Math.max(exponentialDelay, serverDelayMs));
-        coverRetryAtMs.put(url, System.currentTimeMillis() + delay);
-
-        // Avoid flooding the log while a CDN URL is unavailable for a long period.
-        if (attempt == 1 || attempt % 5 == 0) {
-            LOG.warn("Artwork load failed (attempt {}, retry in {} ms): {} ({})",
-                    attempt, delay, url, failure.toString());
-        } else {
-            LOG.debug("Artwork load failed (attempt {}, retry in {} ms): {}",
-                    attempt, delay, url, failure.toString());
-        }
-
-        try {
-            coverExec.schedule(() -> {
-                if (rawCache.containsKey(url) || !coverLoading.add(url)) return;
-                try {
-                    coverExec.execute(() -> loadRaw(url));
-                } catch (RuntimeException rejected) {
-                    coverLoading.remove(url);
-                    LOG.debug("Artwork retry could not be queued: {}", url, rejected);
-                }
-            }, delay, TimeUnit.MILLISECONDS);
-        } catch (RuntimeException rejected) {
-            LOG.debug("Artwork retry could not be scheduled: {}", url, rejected);
-        }
-    }
-
-    private static int[] decodeNative(byte[] bytes) {
-        try (NativeImage img = NativeImage.read(new ByteArrayInputStream(bytes))) {
-            return downsample(img.getWidth(), img.getHeight(), img::getColorArgb, RAW);
-        } catch (Exception e) {
-            LOG.warn("NativeImage decode failed", e);
-            return null;
-        }
-    }
-
-    private static int[] decodeAwt(byte[] bytes) {
-        try {
-            BufferedImage img = ImageIO.read(new ByteArrayInputStream(bytes));
-            if (img == null) return null;
-            return downsample(img.getWidth(), img.getHeight(), img::getRGB, RAW);
-        } catch (Exception e) {
-            LOG.warn("ImageIO decode failed", e);
-            return null;
-        }
-    }
-
-    /** Усреднение по площади до n x n. */
-    private static int[] downsample(int w, int h, IntBinaryOperator px, int n) {
-        int[] out = new int[n * n];
-        for (int ry = 0; ry < n; ry++) {
-            for (int rx = 0; rx < n; rx++) {
-                int x0 = rx * w / n, x1 = Math.max(x0 + 1, (rx + 1) * w / n);
-                int y0 = ry * h / n, y1 = Math.max(y0 + 1, (ry + 1) * h / n);
-                long r = 0, g = 0, b = 0, cnt = 0;
-                for (int y = y0; y < Math.min(y1, h); y++) {
-                    for (int x = x0; x < Math.min(x1, w); x++) {
-                        int c = px.applyAsInt(x, y);
-                        r += (c >> 16) & 0xFF;
-                        g += (c >> 8) & 0xFF;
-                        b += c & 0xFF;
-                        cnt++;
-                    }
-                }
-                if (cnt == 0) cnt = 1;
-                out[ry * n + rx] = 0xFF000000 | ((int) (r / cnt) << 16) | ((int) (g / cnt) << 8) | (int) (b / cnt);
-            }
-        }
-        return out;
-    }
+    // Artwork is isolated from player state and playback control.
+    public int[] pixels(String url, int size) { return artworkManager.pixels(url, size); }
+    public List<String> drainCompletedCoverUrls() { return artworkManager.drainCompletedCoverUrls(); }
+    public int coverAccentColor(String url) { return artworkManager.coverAccentColor(url); }
 
     // ------------------------------------------------------------ controls
 

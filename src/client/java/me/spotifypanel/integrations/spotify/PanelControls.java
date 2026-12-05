@@ -1,5 +1,6 @@
-package me.spotifypanel;
+package me.spotifypanel.integrations.spotify;
 
+import me.spotifypanel.SpotifyPanelMod;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
 import net.minecraft.client.option.KeyBinding;

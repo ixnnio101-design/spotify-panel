@@ -5,7 +5,7 @@
 ## Что отображается
 
 - Обложка альбома и текущий трек берутся из данных Spotify.
-- Текст текущей песни ищется параллельно через LiriQo, Lyrica и Better Lyrics по названию, исполнителю, альбому и длительности. LiriQo запрашивается в режиме полноты результатов; поиск ждёт ответы провайдеров до 32 секунд, принимает первый корректный результат с синхронизированными строками и отменяет остальные запросы. Если источники временно не ответили или не вернули синхронизацию, выполняется одна автоматическая повторная попытка через 7 секунд; после неудачи повторный запуск того же трека также может инициировать поиск с защитой от частых повторов. Ошибка авторизации одного провайдера не блокирует остальные. Текст хранится только в RAM для текущего трека и очищается при переключении или отсутствии активного трека; история и запись текстов на диск не используются. Запросы выполняются в фоне, при ограничениях учитывается `Retry-After`.
+- Текст текущей песни ищется параллельно через LiriQo, Lyrica и Better Lyrics. Для поиска используется общий лимит ожидания 8 секунд. LiriQo сначала выполняет быстрый запрос, а при отсутствии результата запускает более полный поиск в рамках того же общего лимита — дополнительное время сверх 8 секунд не добавляется. После возобновления трека повторный поиск допускается не чаще одного раза за 15 секунд. Автоматической отдельной попытки ровно через 7 секунд нет. Принимаются только синхронизированные строки с проверкой названия и основного исполнителя; ошибки одного источника не блокируют остальные. Тексты хранятся только в RAM и не записываются на диск. Запросы выполняются в фоне, при ограничениях учитывается `Retry-After`.
 - Название трека, исполнитель, состояние воспроизведения, прогресс и громкость рисуются в динамическую текстуру Java-кодом.
 - Основная форма панели загружается из `assets/spotify-panel/models/panel.bbmodel` — это обновлённая плоская модель Blockbench с 15 отдельными частями, включая широкую подложку `search_corpus` и отдельный корпус ввода `search`.
 - Каждый элемент из Blockbench отрисовывается как плоская поверхность в мировых координатах. Исходные координаты X задают только небольшой разнос слоёв по глубине; искусственная толщина и боковые грани не добавляются.
@@ -57,3 +57,9 @@ Clicking a playlist icon opens the playlist and starts its first available track
 ### Lyrics providers
 
 LiriQo, Lyrica and Better Lyrics are queried concurrently. The panel accepts timestamped lines only and keeps up to 200 found synced results in a bounded RAM LRU cache (approximately 8 MB maximum); returning to a cached track displays its lyrics without another provider request. Lyrics are never written to the SSD cache. Before public distribution, verify the rights and terms needed to display lyrics returned by third-party providers.
+
+## Refresh-token storage
+
+The refresh token is stored encrypted in `config/spotifypanel.json` using AES-GCM. The encryption key is kept in the sidecar file `config/.spotify-panel-token.key`, with owner-only POSIX permissions where the filesystem supports them. Existing plaintext configurations are migrated automatically when they are loaded.
+
+This protects the token from casual disclosure when only the JSON file is copied. It is **not** equivalent to Windows Credential Manager, macOS Keychain, or a Linux secret service: anyone who obtains both files under the same user account can decrypt the token. Do not share either file.
