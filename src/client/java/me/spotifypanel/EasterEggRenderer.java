@@ -312,10 +312,16 @@ public final class EasterEggRenderer {
 
                 if (target < gifDecoder.currentFrame) {
                     gifDecoder.close();
-                    gifDecoder = GifDecoder.open();
-                    frameWidth = gifDecoder.width;
-                    frameHeight = gifDecoder.height;
-                    frameCount = gifDecoder.count;
+                    gifDecoder = null;
+                    GifDecoder reopened = GifDecoder.open();
+                    if (generation != loadGeneration) {
+                        reopened.close();
+                        break;
+                    }
+                    gifDecoder = reopened;
+                    frameWidth = reopened.width;
+                    frameHeight = reopened.height;
+                    frameCount = reopened.count;
                     target = Math.floorMod(requested, frameCount);
                 }
 
