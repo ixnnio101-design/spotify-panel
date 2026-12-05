@@ -22,6 +22,7 @@ import javax.imageio.stream.ImageInputStream;
 import java.awt.AlphaComposite;
 import java.awt.Graphics2D;
 import java.awt.Rectangle;
+import java.awt.RenderingHints;
 import java.awt.image.BufferedImage;
 import java.io.InputStream;
 import java.util.Iterator;
@@ -47,7 +48,13 @@ public final class EasterEggRenderer {
 
     private static final long FADE_IN_MS = 180L;
     private static final long FADE_OUT_MS = 160L;
-    private static final int TARGET_FPS = 30;
+    // Decode at the GIF's source cadence, but cap texture uploads to reduce render-thread work.
+    private static final int SOURCE_FPS = 30;
+    private static final int MAX_TEXTURE_FPS = 24;
+    private static final long MIN_FRAME_REQUEST_INTERVAL_NS = 1_000_000_000L / MAX_TEXTURE_FPS;
+    // The source GIF is 720x720. At this sky distance, a 384px texture is sufficient
+    // for the on-screen size while cutting CPU pixel copies and GPU uploads substantially.
+    private static final int MAX_TEXTURE_DIMENSION = 384;
     // The effect is anchored once at the first cue for a track.
     // The quad is deliberately small and flat instead of being wrapped around a sky dome.
     private static final double PATCH_DISTANCE = 96.0;
@@ -72,6 +79,7 @@ public final class EasterEggRenderer {
     private static volatile boolean loadFailed;
     private static NativeImageBackedTexture texture;
     private static int uploadedFrame = -1;
+    private static long lastFrameRequestNanos;
 
     private record GifFrame(int index, int[] argbPixels) {}
 
@@ -129,6 +137,7 @@ public final class EasterEggRenderer {
         if (activeCueStart != cueStart) {
             activeCueStart = cueStart;
             uploadedFrame = -1;
+            lastFrameRequestNanos = 0L;
         }
 
         double alphaProgress = Math.min(1.0,
@@ -140,7 +149,7 @@ public final class EasterEggRenderer {
         if (alphaProgress <= 0.0) return;
 
         long elapsedMs = Math.max(0L, progressMs - cueStart);
-        int timelineFrame = (int) (elapsedMs * TARGET_FPS / 1_000L);
+        int timelineFrame = (int) (elapsedMs * SOURCE_FPS / 1_000L);
         requestFrame(timelineFrame);
 
         // Keep the last decoded frame visible while the GIF worker prepares the next one.
@@ -216,7 +225,14 @@ public final class EasterEggRenderer {
         int expected = frameCount > 0 ? Math.floorMod(frameIndex, frameCount) : frameIndex;
         GifFrame current = readyFrame;
         if (current != null && current.index() == expected) return;
+        if (requestedFrame == frameIndex) return;
 
+        long now = System.nanoTime();
+        if (lastFrameRequestNanos != 0L
+                && now - lastFrameRequestNanos < MIN_FRAME_REQUEST_INTERVAL_NS) {
+            return;
+        }
+        lastFrameRequestNanos = now;
         requestedFrame = frameIndex;
         if (gifLoading.compareAndSet(false, true)) {
             GIF_EXECUTOR.execute(EasterEggRenderer::decodeRequestedFrames);
@@ -229,8 +245,8 @@ public final class EasterEggRenderer {
             if (gifDecoder == null) {
                 loadAttempted = true;
                 gifDecoder = GifDecoder.open();
-                frameWidth = gifDecoder.width;
-                frameHeight = gifDecoder.height;
+                frameWidth = gifDecoder.outputWidth;
+                frameHeight = gifDecoder.outputHeight;
                 frameCount = gifDecoder.count;
             }
 
@@ -242,8 +258,8 @@ public final class EasterEggRenderer {
                 if (target < gifDecoder.currentFrame) {
                     gifDecoder.close();
                     gifDecoder = GifDecoder.open();
-                    frameWidth = gifDecoder.width;
-                    frameHeight = gifDecoder.height;
+                    frameWidth = gifDecoder.outputWidth;
+                    frameHeight = gifDecoder.outputHeight;
                     frameCount = gifDecoder.count;
                     target = Math.floorMod(requested, frameCount);
                 }
@@ -278,6 +294,9 @@ public final class EasterEggRenderer {
         private final int height;
         private final int count;
         private final BufferedImage canvas;
+        private final int outputWidth;
+        private final int outputHeight;
+        private final BufferedImage outputCanvas;
         private int currentFrame = -1;
         private String previousDisposal = "none";
         private Rectangle previousRect;
@@ -291,6 +310,10 @@ public final class EasterEggRenderer {
             this.height = height;
             this.count = count;
             this.canvas = new BufferedImage(width, height, BufferedImage.TYPE_INT_ARGB);
+            double scale = Math.min(1.0, MAX_TEXTURE_DIMENSION / (double) Math.max(width, height));
+            this.outputWidth = Math.max(1, (int) Math.round(width * scale));
+            this.outputHeight = Math.max(1, (int) Math.round(height * scale));
+            this.outputCanvas = new BufferedImage(outputWidth, outputHeight, BufferedImage.TYPE_INT_ARGB);
             this.previousRect = new Rectangle(0, 0, width, height);
         }
 
@@ -382,8 +405,19 @@ public final class EasterEggRenderer {
                 currentFrame = nextIndex;
             }
 
-            // Preserve full ARGB color and transparency at the original frame dimensions.
-            int[] pixels = canvas.getRGB(0, 0, width, height, null, 0, width);
+            // Composite at source resolution first so GIF disposal/transparency remain correct,
+            // then downscale once on the decoder thread. Only the smaller texture reaches the GPU.
+            Graphics2D scaled = outputCanvas.createGraphics();
+            try {
+                scaled.setComposite(AlphaComposite.Src);
+                scaled.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
+                        RenderingHints.VALUE_INTERPOLATION_BILINEAR);
+                scaled.drawImage(canvas, 0, 0, outputWidth, outputHeight, null);
+            } finally {
+                scaled.dispose();
+            }
+            int[] pixels = outputCanvas.getRGB(0, 0, outputWidth, outputHeight,
+                    null, 0, outputWidth);
             return new GifFrame(target, pixels);
         }
 
