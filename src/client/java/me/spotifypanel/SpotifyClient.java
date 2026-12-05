@@ -658,14 +658,22 @@ public final class SpotifyClient {
 
     /** Revalidate metadata when the user switches to another library section. */
     public void onLibrarySectionOpened(LibraryEntry entry) {
-        visibleSelection = entry;
+        setVisibleSelection(entry);
         if (!auth.isLoggedIn()) return;
         exec.execute(() -> refreshVisibleCoreLibrary(true));
     }
 
     /** Current selection is used to refresh its contents after a playlist snapshot changes. */
     public void setVisibleSelection(LibraryEntry entry) {
+        LibraryEntry previous = visibleSelection;
+        String previousKey = previous == null || previous.key() == null ? "" : previous.key();
+        String nextKey = entry == null || entry.key() == null ? "" : entry.key();
         visibleSelection = entry;
+        if (!previousKey.equals(nextKey)) {
+            synchronized (itemCacheLock) {
+                trimItemCacheLocked();
+            }
+        }
     }
 
     public Snapshot snapshot() {
@@ -780,28 +788,38 @@ public final class SpotifyClient {
             itemCacheLru.put(key, Boolean.TRUE);
             if (refreshTimestamp) itemsTime.put(key, System.currentTimeMillis());
 
-            while (cachedItemRecords > MAX_CACHED_ITEM_RECORDS && !itemCacheLru.isEmpty()) {
-                Iterator<String> iterator = itemCacheLru.keySet().iterator();
-                String oldestKey = null;
-                while (iterator.hasNext()) {
-                    String candidate = iterator.next();
-                    // Favorites and saved episodes are core library sections. Keep them
-                    // available even when their combined size is above the soft LRU cap.
-                    if (!"saved_tracks:liked".equals(candidate)
-                            && !"saved_episodes:episodes".equals(candidate)) {
-                        oldestKey = candidate;
-                        iterator.remove();
-                        break;
-                    }
+            trimItemCacheLocked();
+        }
+    }
+
+    /**
+     * Must be called while holding itemCacheLock. Active and in-flight collections
+     * are exempt from the soft global LRU cap; they become evictable once inactive.
+     */
+    private void trimItemCacheLocked() {
+        LibraryEntry selected = visibleSelection;
+        String visibleKey = selected == null || selected.key() == null ? "" : selected.key();
+        Set<String> loadingKeys = itemLoads.keySet();
+
+        while (cachedItemRecords > MAX_CACHED_ITEM_RECORDS && !itemCacheLru.isEmpty()) {
+            Iterator<String> iterator = itemCacheLru.keySet().iterator();
+            String oldestKey = null;
+            while (iterator.hasNext()) {
+                String candidate = iterator.next();
+                if (ItemCacheRetention.canEvict(candidate, visibleKey, loadingKeys)) {
+                    oldestKey = candidate;
+                    iterator.remove();
+                    break;
                 }
-                if (oldestKey == null) break;
-                List<Item> removed = items.remove(oldestKey);
-                if (removed != null) {
-                    cachedItemRecords -= Math.max(1, removed.size());
-                    itemsTime.remove(oldestKey);
-                    itemErrors.remove(oldestKey);
-                    loadedPlaylistSnapshotIds.remove(oldestKey);
-                }
+            }
+            if (oldestKey == null) break;
+
+            List<Item> removed = items.remove(oldestKey);
+            if (removed != null) {
+                cachedItemRecords -= Math.max(1, removed.size());
+                itemsTime.remove(oldestKey);
+                itemErrors.remove(oldestKey);
+                loadedPlaylistSnapshotIds.remove(oldestKey);
             }
         }
     }
@@ -2755,20 +2773,27 @@ public final class SpotifyClient {
 
         if (shouldStart.get()) {
             exec.submit(() -> {
+                List<Item> loadedItems = null;
                 try {
-                    loadItems(entry, key);
+                    loadedItems = loadItems(entry, key);
                 } catch (Exception e) {
                     itemErrors.put(key, "Содержимое: " + errText(e));
                 } finally {
-                    future.complete(cachedItems(key));
+                    // The future owns the completed result independently of cache residency.
+                    // A concurrent cache trim must not turn a successful load into null.
+                    List<Item> result = loadedItems != null ? loadedItems : cachedItems(key);
+                    future.complete(result);
                     itemLoads.remove(key, future);
+                    synchronized (itemCacheLock) {
+                        trimItemCacheLocked();
+                    }
                 }
             });
         }
         return future;
     }
 
-    private void loadItems(LibraryEntry entry, String key) throws Exception {
+    private List<Item> loadItems(LibraryEntry entry, String key) throws Exception {
         List<Item> out = new ArrayList<>();
         String playlistSnapshotAtStart = "playlist".equals(entry.kind())
                 ? playlistSnapshotIds.getOrDefault(entry.id(), "") : "";
@@ -2784,7 +2809,7 @@ public final class SpotifyClient {
                 case "audiobook" -> endpoint = "/audiobooks/" + entry.id() + "/chapters";
                 default -> {
                     itemErrors.put(key, "Для этого раздела список элементов не поддерживается.");
-                    return;
+                    return null;
                 }
             }
             String separator = endpoint.contains("?") ? "&" : "?";
@@ -2852,6 +2877,7 @@ public final class SpotifyClient {
             // mark the incomplete result as a fresh cache entry.
             cacheItems(key, List.copyOf(out));
         }
+        return List.copyOf(out);
     }
 
     /**
