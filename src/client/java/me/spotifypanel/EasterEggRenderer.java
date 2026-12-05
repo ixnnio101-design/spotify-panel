@@ -50,9 +50,9 @@ public final class EasterEggRenderer {
     private static final int TARGET_FPS = 30;
     // The effect is anchored once at the first cue for a track.
     // The quad is deliberately small and flat instead of being wrapped around a sky dome.
-    private static final double PATCH_DISTANCE = 22.0;
-    private static final double PATCH_WIDTH_BLOCKS = 6.0;
-    private static final double PATCH_HEIGHT_ABOVE_EYES = 11.0;
+    private static final double PATCH_DISTANCE = 96.0;
+    private static final double PATCH_WIDTH_BLOCKS = 18.0;
+    private static final double PATCH_ELEVATION = Math.toRadians(25.0);
 
     // The full-resolution GIF is decoded on demand, one composited frame at a time.
     // No downsampling or RGB565 conversion is used; only the current ARGB frame is retained.
@@ -80,6 +80,7 @@ public final class EasterEggRenderer {
     private static boolean patchAnchorCaptured;
     private static Vec3d patchCenterWorld;
     private static Vec3d patchRight;
+    private static Vec3d patchUp;
     private static Vec3d patchNormal;
 
     private EasterEggRenderer() {}
@@ -106,6 +107,7 @@ public final class EasterEggRenderer {
             patchAnchorCaptured = false;
             patchCenterWorld = null;
             patchRight = null;
+            patchUp = null;
             patchNormal = null;
         }
 
@@ -141,12 +143,13 @@ public final class EasterEggRenderer {
         int timelineFrame = (int) (elapsedMs * TARGET_FPS / 1_000L);
         requestFrame(timelineFrame);
 
-        int expectedFrame = frameCount > 0 ? Math.floorMod(timelineFrame, frameCount) : timelineFrame;
+        // Keep the last decoded frame visible while the GIF worker prepares the next one.
+        // Requiring an exact frame match here made the entire image disappear between decodes.
         GifFrame frame = readyFrame;
-        if (frame == null || frame.index() != expectedFrame || !ensureTexture(client)) return;
-        if (expectedFrame != uploadedFrame) {
+        if (frame == null || !ensureTexture(client)) return;
+        if (frame.index() != uploadedFrame) {
             uploadFrame(frame);
-            uploadedFrame = expectedFrame;
+            uploadedFrame = frame.index();
         }
 
         int alpha = (int) Math.round(255.0 * alphaProgress);
@@ -193,15 +196,19 @@ public final class EasterEggRenderer {
         double yaw = Math.toRadians(camera.getYaw());
         double sinYaw = Math.sin(yaw);
         double cosYaw = Math.cos(yaw);
+        double sinElevation = Math.sin(PATCH_ELEVATION);
+        double cosElevation = Math.cos(PATCH_ELEVATION);
 
-        Vec3d forward = new Vec3d(-sinYaw, 0.0, cosYaw).normalize();
+        Vec3d forward = new Vec3d(
+                -sinYaw * cosElevation, sinElevation, cosYaw * cosElevation).normalize();
         patchRight = new Vec3d(-cosYaw, 0.0, -sinYaw).normalize();
+        patchUp = new Vec3d(
+                sinYaw * sinElevation, cosElevation, -cosYaw * sinElevation).normalize();
         patchNormal = forward.negate();
 
-        // World coordinates are captured once, not recalculated from the camera each frame.
-        patchCenterWorld = camera.getCameraPos()
-                .add(forward.multiply(PATCH_DISTANCE))
-                .add(0.0, PATCH_HEIGHT_ABOVE_EYES, 0.0);
+        // Store a world-space anchor well out in the sky to avoid nearby terrain and trees
+        // cutting through the image. Its position and orientation remain fixed for this track.
+        patchCenterWorld = camera.getCameraPos().add(forward.multiply(PATCH_DISTANCE));
     }
 
     private static void requestFrame(int frameIndex) {
@@ -458,7 +465,7 @@ public final class EasterEggRenderer {
      * UV v=0 is the top edge of the GIF, so the decoded frame is not vertically flipped.
      */
     private static void renderFlatPatch(WorldRenderContext context, MinecraftClient client, int alpha) {
-        if (patchCenterWorld == null || patchRight == null || patchNormal == null) return;
+        if (patchCenterWorld == null || patchRight == null || patchUp == null || patchNormal == null) return;
 
         Vec3d cameraPosition = client.gameRenderer.getCamera().getCameraPos();
         Vec3d center = patchCenterWorld.subtract(cameraPosition);
@@ -466,7 +473,7 @@ public final class EasterEggRenderer {
         double aspect = frameWidth > 0 && frameHeight > 0
                 ? frameHeight / (double) frameWidth : 1.0;
         double height = PATCH_WIDTH_BLOCKS * aspect;
-        Vec3d halfUp = new Vec3d(0.0, height * 0.5, 0.0);
+        Vec3d halfUp = patchUp.multiply(height * 0.5);
 
         Vec3d bottomLeft = center.subtract(halfRight).subtract(halfUp);
         Vec3d bottomRight = center.add(halfRight).subtract(halfUp);
