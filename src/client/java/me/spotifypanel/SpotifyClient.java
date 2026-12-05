@@ -250,12 +250,81 @@ public final class SpotifyClient {
     private volatile String playlistsError = "";
     private volatile long nextPlaylistTry = 0;
     private volatile long retryAfterMs = 0;
-    // Shared Spotify API cooldown after HTTP 429; all background requests honor Retry-After.
+    // Spotify's rolling rate limit and Development Mode quota require separate cooldowns.
+    private static final long API_RATE_LIMIT_FALLBACK_MS = 5_000L;
+    private static final long API_RATE_LIMIT_MAX_COOLDOWN_MS = 5 * 60_000L;
+    // If Spotify omits Retry-After for an exhausted quota, pause conservatively for 24 hours.
+    // This is a local retry delay, not a guarantee that Spotify resets the quota after 24 hours.
+    private static final long API_QUOTA_FALLBACK_COOLDOWN_MS = TimeUnit.HOURS.toMillis(24);
+    private static final long API_QUOTA_MAX_COOLDOWN_MS = TimeUnit.DAYS.toMillis(7);
+
     private volatile long apiCooldownUntilMs = 0;
+    private volatile long apiQuotaCooldownUntilMs = 0;
     private volatile int playlistFails = 0;
 
-    private synchronized void extendApiCooldown(long untilMs) {
-        apiCooldownUntilMs = Math.max(apiCooldownUntilMs, untilMs);
+    private synchronized void registerApi429(HttpResponse<String> response) {
+        long nowMs = System.currentTimeMillis();
+        String retryAfter = response.headers().firstValue("Retry-After").orElse("");
+        boolean quotaExceeded = "QUOTA_EXCEEDED".equals(apiErrorReason(response.body()));
+        long delayMs = quotaExceeded
+                ? Net.retryAfterDelayMillis(retryAfter, API_QUOTA_FALLBACK_COOLDOWN_MS, API_QUOTA_MAX_COOLDOWN_MS)
+                : Net.retryAfterDelayMillis(retryAfter, API_RATE_LIMIT_FALLBACK_MS, API_RATE_LIMIT_MAX_COOLDOWN_MS);
+        long untilMs = nowMs + Math.max(1_000L, delayMs);
+
+        if (quotaExceeded) {
+            apiQuotaCooldownUntilMs = Math.max(apiQuotaCooldownUntilMs, untilMs);
+            delayMs = Math.max(1_000L, apiQuotaCooldownUntilMs - nowMs);
+        } else {
+            apiCooldownUntilMs = Math.max(apiCooldownUntilMs, untilMs);
+            delayMs = Math.max(1_000L, apiCooldownUntilMs - nowMs);
+        }
+        retryAfterMs = Math.max(retryAfterMs, delayMs);
+    }
+
+    private long apiCooldownRemainingMs(long nowMs) {
+        return Math.max(0L, Math.max(apiCooldownUntilMs, apiQuotaCooldownUntilMs) - nowMs);
+    }
+
+    private String apiCooldownMessage(long nowMs) {
+        long quotaRemaining = apiQuotaCooldownUntilMs - nowMs;
+        long rateLimitRemaining = apiCooldownUntilMs - nowMs;
+        if (quotaRemaining > rateLimitRemaining && quotaRemaining > 0) {
+            return apiQuotaCooldownMessage(quotaRemaining);
+        }
+        if (rateLimitRemaining > 0) {
+            return apiRateLimitCooldownMessage(rateLimitRemaining);
+        }
+        return quotaRemaining > 0 ? apiQuotaCooldownMessage(quotaRemaining) : "";
+    }
+
+    private String api429Message(String responseBody) {
+        long nowMs = System.currentTimeMillis();
+        if ("QUOTA_EXCEEDED".equals(apiErrorReason(responseBody))) {
+            return apiQuotaCooldownMessage(Math.max(1_000L, apiQuotaCooldownUntilMs - nowMs));
+        }
+        return apiRateLimitCooldownMessage(Math.max(1_000L, apiCooldownUntilMs - nowMs));
+    }
+
+    private static String apiQuotaCooldownMessage(long remainingMs) {
+        return "Квота Spotify Web API приложения исчерпана (QUOTA_EXCEEDED). Повторная проверка не раньше чем через "
+                + formatCooldownDuration(remainingMs)
+                + ". Проверь квоту приложения в Spotify Developer Dashboard.";
+    }
+
+    private static String apiRateLimitCooldownMessage(long remainingMs) {
+        return "Spotify ограничил частоту запросов (HTTP 429). Повторная попытка не раньше чем через "
+                + formatCooldownDuration(remainingMs) + ".";
+    }
+
+    private static String formatCooldownDuration(long remainingMs) {
+        long seconds = Math.max(1L, (remainingMs + 999L) / 1_000L);
+        if (seconds < 60L) return seconds + " сек.";
+        long minutes = (seconds + 59L) / 60L;
+        if (minutes < 60L) return minutes + " мин.";
+        long hours = (minutes + 59L) / 60L;
+        if (hours < 24L) return hours + " ч.";
+        long days = (hours + 23L) / 24L;
+        return days + " дн.";
     }
     private final java.util.concurrent.atomic.AtomicBoolean playlistsLoading = new java.util.concurrent.atomic.AtomicBoolean();
     private final AtomicBoolean coreLibraryLoading = new AtomicBoolean();
@@ -464,6 +533,20 @@ public final class SpotifyClient {
             }
             if (response.statusCode() != 200) {
                 // A rate limit or transient API failure must not trigger a blind play.
+                if (response.statusCode() == 429) {
+                    String message = api429Message(response.body());
+                    synchronized (playbackStateLock) {
+                        Snapshot current = snapshot;
+                        if (current.status() == Status.ACTIVE) {
+                            snapshot = new Snapshot(current.status(), current.playing(), current.track(),
+                                    current.progressMs(), current.fetchedAtMs(), current.device(), current.volume(),
+                                    current.shuffle(), current.repeat(), message);
+                        } else {
+                            snapshot = Snapshot.error(message);
+                        }
+                    }
+                    SpotifyPanelMod.say(message);
+                }
                 endLikedSession(queue);
                 return;
             }
@@ -838,6 +921,8 @@ public final class SpotifyClient {
                     String message;
                     if (response.statusCode() == 403) {
                         message = "Spotify отклонил поиск (HTTP 403). Проверь доступность Web API для приложения и аккаунта.";
+                    } else if (response.statusCode() == 429) {
+                        message = "Поиск Spotify: " + api429Message(response.body());
                     } else {
                         message = "Поиск Spotify: HTTP " + response.statusCode()
                                 + (detail.isEmpty() ? "" : " — " + detail);
@@ -866,10 +951,11 @@ public final class SpotifyClient {
     // ------------------------------------------------------------- HTTP
 
     private HttpResponse<String> send(String method, String path, String jsonBody) throws Exception {
-        long remainingCooldown = apiCooldownUntilMs - System.currentTimeMillis();
+        long nowMs = System.currentTimeMillis();
+        long remainingCooldown = apiCooldownRemainingMs(nowMs);
         if (remainingCooldown > 0) {
-            throw new IOException("Spotify временно ограничил запросы. Повтори через "
-                    + Math.max(1, (remainingCooldown + 999) / 1000) + " сек.");
+            retryAfterMs = Math.max(retryAfterMs, remainingCooldown);
+            throw new IOException(apiCooldownMessage(nowMs));
         }
 
         String cacheKey = method.toUpperCase(java.util.Locale.ROOT) + " " + path;
@@ -893,9 +979,7 @@ public final class SpotifyClient {
         }
         HttpResponse<String> response = Net.http().send(b.build(), HttpResponse.BodyHandlers.ofString());
         if (response.statusCode() == 429) {
-            long delayMs = Net.retryAfterDelayMillis(
-                    response.headers().firstValue("Retry-After").orElse(""), 5_000L, 5 * 60_000L);
-            extendApiCooldown(System.currentTimeMillis() + Math.max(1_000L, delayMs));
+            registerApi429(response);
         }
 
         if (cacheableGet && response.statusCode() == 304 && cached != null) {
@@ -975,11 +1059,17 @@ public final class SpotifyClient {
             }
 
             long now = System.currentTimeMillis();
-            if (now < apiCooldownUntilMs) {
-                // Keep the last known playback card visible during the cooldown.
-                // Only show an unavailable state when there is no active snapshot to preserve.
-                if (snapshot.status() != Status.ACTIVE) {
-                    snapshot = Snapshot.error("Spotify временно ограничил запросы. Повторная проверка позже.");
+            long cooldownRemaining = apiCooldownRemainingMs(now);
+            if (cooldownRemaining > 0) {
+                // Keep the last known playback card visible while every Spotify API request is paused.
+                String cooldownMessage = apiCooldownMessage(now);
+                Snapshot current = snapshot;
+                if (current.status() == Status.ACTIVE) {
+                    snapshot = new Snapshot(current.status(), current.playing(), current.track(),
+                            current.progressMs(), current.fetchedAtMs(), current.device(), current.volume(),
+                            current.shuffle(), current.repeat(), cooldownMessage);
+                } else {
+                    snapshot = Snapshot.error(cooldownMessage);
                 }
                 return;
             }
@@ -1015,15 +1105,16 @@ public final class SpotifyClient {
                 }
                 clearCurrentLyrics();
             } else if (sc == 429) {
+                if (playbackIntentAtStart != playbackIntentSequence.get()) return;
+                String message = api429Message(r.body());
                 synchronized (playbackStateLock) {
-                    if (playbackIntentAtStart != playbackIntentSequence.get()) return;
                     Snapshot current = snapshot;
                     if (current.status() == Status.ACTIVE) {
                         snapshot = new Snapshot(current.status(), current.playing(), current.track(),
                                 current.progressMs(), current.fetchedAtMs(), current.device(), current.volume(),
-                                current.shuffle(), current.repeat(), "Слишком много запросов (429)");
+                                current.shuffle(), current.repeat(), message);
                     } else {
-                        snapshot = Snapshot.error("Слишком много запросов (429)");
+                        snapshot = Snapshot.error(message);
                     }
                 }
             } else if (sc != 200) {
@@ -1040,6 +1131,16 @@ public final class SpotifyClient {
                 if (playbackIntentAtStart != playbackIntentSequence.get()) return;
                 if (!auth.isLoggedIn()) {
                     snapshot = Snapshot.of(Status.LOGGED_OUT);
+                } else if (apiCooldownRemainingMs(System.currentTimeMillis()) > 0) {
+                    Snapshot current = snapshot;
+                    String message = apiCooldownMessage(System.currentTimeMillis());
+                    if (current.status() == Status.ACTIVE) {
+                        snapshot = new Snapshot(current.status(), current.playing(), current.track(),
+                                current.progressMs(), current.fetchedAtMs(), current.device(), current.volume(),
+                                current.shuffle(), current.repeat(), message);
+                    } else {
+                        snapshot = Snapshot.error(message);
+                    }
                 } else {
                     snapshot = Snapshot.error(errText(e));
                 }
@@ -2148,6 +2249,17 @@ public final class SpotifyClient {
         });
     }
 
+    private static String apiErrorReason(String body) {
+        try {
+            JsonObject root = JsonParser.parseString(body).getAsJsonObject();
+            JsonElement error = root.get("error");
+            if (error != null && error.isJsonObject()) {
+                return str(error.getAsJsonObject(), "reason").trim().toUpperCase(java.util.Locale.ROOT);
+            }
+        } catch (Exception ignored) {}
+        return "";
+    }
+
     private static String apiMessage(String body) {
         try {
             JsonObject o = JsonParser.parseString(body).getAsJsonObject();
@@ -2169,11 +2281,7 @@ public final class SpotifyClient {
             String separator = endpoint.contains("?") ? "&" : "?";
             HttpResponse<String> r = send("GET", endpoint + separator + "limit=50&offset=" + offset, null);
             if (r.statusCode() != 200) {
-                if (r.statusCode() == 429) {
-                    long delay = Net.retryAfterDelayMillis(
-                            r.headers().firstValue("Retry-After").orElse(""), 5_000L, 5 * 60_000L);
-                    retryAfterMs = Math.max(retryAfterMs, delay);
-                }
+                if (r.statusCode() == 429) throw new IOException(api429Message(r.body()));
                 if (r.statusCode() == 401) auth.invalidate();
                 throw new IOException("HTTP " + r.statusCode() + (apiMessage(r.body()).isEmpty() ? "" : ": " + apiMessage(r.body())));
             }
@@ -2198,6 +2306,7 @@ public final class SpotifyClient {
         HttpResponse<String> response = send("GET", endpoint + separator + "limit=50&offset=0", null);
         if (response.statusCode() != 200) {
             if (response.statusCode() == 401) auth.invalidate();
+            if (response.statusCode() == 429) throw new IOException(api429Message(response.body()));
             throw new IOException("HTTP " + response.statusCode()
                     + (apiMessage(response.body()).isEmpty() ? "" : ": " + apiMessage(response.body())));
         }
@@ -2216,7 +2325,7 @@ public final class SpotifyClient {
     private void refreshVisibleCoreLibrary(boolean immediate) {
         long refreshStartedAt = System.currentTimeMillis();
         if (!auth.isLoggedIn() || SpotifyPanelMod.config == null || !SpotifyPanelMod.config.visible
-                || visibleSelection == null || playlistsLoading.get() || refreshStartedAt < apiCooldownUntilMs
+                || visibleSelection == null || playlistsLoading.get() || apiCooldownRemainingMs(refreshStartedAt) > 0
                 || (immediate && refreshStartedAt - lastCoreLibraryRefreshAtMs < 5_000L)
                 || (!immediate && refreshStartedAt - lastCoreLibraryRefreshAtMs < CORE_LIBRARY_REFRESH_INTERVAL_MS)
                 || !coreLibraryLoading.compareAndSet(false, true)) return;
@@ -2312,7 +2421,12 @@ public final class SpotifyClient {
                 if (currentEntry != null) requestItemsAsync(currentEntry, false);
             }
         } catch (Exception e) {
-            // Keep the last good snapshot. The normal full refresh and API cooldown handle recovery.
+            // Keep the last good snapshot, but surface Spotify's explicit 429 reason.
+            String cooldownMessage = apiCooldownMessage(System.currentTimeMillis());
+            if (!cooldownMessage.isEmpty()) {
+                playlistsError = cooldownMessage;
+                SpotifyPanelMod.say(cooldownMessage + " Данные медиатеки оставлены без изменений.");
+            }
             LOG.debug("Core Spotify library refresh failed", e);
         } finally {
             coreLibraryLoading.set(false);
@@ -2365,11 +2479,7 @@ public final class SpotifyClient {
             String path = "/me/following?type=artist&limit=50" + (after.isEmpty() ? "" : "&after=" + after);
             HttpResponse<String> r = send("GET", path, null);
             if (r.statusCode() != 200) {
-                if (r.statusCode() == 429) {
-                    long delay = Net.retryAfterDelayMillis(
-                            r.headers().firstValue("Retry-After").orElse(""), 5_000L, 5 * 60_000L);
-                    retryAfterMs = Math.max(retryAfterMs, delay);
-                }
+                if (r.statusCode() == 429) throw new IOException(api429Message(r.body()));
                 if (r.statusCode() == 401) auth.invalidate();
                 throw new IOException("HTTP " + r.statusCode() + (apiMessage(r.body()).isEmpty() ? "" : ": " + apiMessage(r.body())));
             }
@@ -2496,8 +2606,8 @@ public final class SpotifyClient {
             if (retryAfterMs > 0) {
                 // Spotify applies a shared API rate limit. Stop this refresh immediately
                 // instead of hammering every remaining library endpoint with HTTP 429.
-                playlistsError = "Spotify ограничил запросы (HTTP 429). Медиатека сохранена; повторная загрузка будет позже.";
-                SpotifyPanelMod.say(playlistsError + " Подожди и не запускай /spotify login повторно.");
+                playlistsError = apiCooldownMessage(System.currentTimeMillis());
+                SpotifyPanelMod.say(playlistsError + " Медиатека сохранена; повторная загрузка будет позже.");
                 return;
             }
         }
@@ -2514,8 +2624,8 @@ public final class SpotifyClient {
             if (retryAfterMs > 0) {
                 // Spotify applies a shared API rate limit. Stop this refresh immediately
                 // instead of hammering every remaining library endpoint with HTTP 429.
-                playlistsError = "Spotify ограничил запросы (HTTP 429). Медиатека сохранена; повторная загрузка будет позже.";
-                SpotifyPanelMod.say(playlistsError + " Подожди и не запускай /spotify login повторно.");
+                playlistsError = apiCooldownMessage(System.currentTimeMillis());
+                SpotifyPanelMod.say(playlistsError + " Медиатека сохранена; повторная загрузка будет позже.");
                 return;
             }
         }
@@ -2532,8 +2642,8 @@ public final class SpotifyClient {
             if (retryAfterMs > 0) {
                 // Spotify applies a shared API rate limit. Stop this refresh immediately
                 // instead of hammering every remaining library endpoint with HTTP 429.
-                playlistsError = "Spotify ограничил запросы (HTTP 429). Медиатека сохранена; повторная загрузка будет позже.";
-                SpotifyPanelMod.say(playlistsError + " Подожди и не запускай /spotify login повторно.");
+                playlistsError = apiCooldownMessage(System.currentTimeMillis());
+                SpotifyPanelMod.say(playlistsError + " Медиатека сохранена; повторная загрузка будет позже.");
                 return;
             }
         }
@@ -2557,8 +2667,8 @@ public final class SpotifyClient {
             if (retryAfterMs > 0) {
                 // Spotify applies a shared API rate limit. Stop this refresh immediately
                 // instead of hammering every remaining library endpoint with HTTP 429.
-                playlistsError = "Spotify ограничил запросы (HTTP 429). Медиатека сохранена; повторная загрузка будет позже.";
-                SpotifyPanelMod.say(playlistsError + " Подожди и не запускай /spotify login повторно.");
+                playlistsError = apiCooldownMessage(System.currentTimeMillis());
+                SpotifyPanelMod.say(playlistsError + " Медиатека сохранена; повторная загрузка будет позже.");
                 return;
             }
         }
@@ -2575,8 +2685,8 @@ public final class SpotifyClient {
             if (retryAfterMs > 0) {
                 // Spotify applies a shared API rate limit. Stop this refresh immediately
                 // instead of hammering every remaining library endpoint with HTTP 429.
-                playlistsError = "Spotify ограничил запросы (HTTP 429). Медиатека сохранена; повторная загрузка будет позже.";
-                SpotifyPanelMod.say(playlistsError + " Подожди и не запускай /spotify login повторно.");
+                playlistsError = apiCooldownMessage(System.currentTimeMillis());
+                SpotifyPanelMod.say(playlistsError + " Медиатека сохранена; повторная загрузка будет позже.");
                 return;
             }
         }
@@ -2604,8 +2714,8 @@ public final class SpotifyClient {
             if (retryAfterMs > 0) {
                 // Spotify applies a shared API rate limit. Stop this refresh immediately
                 // instead of hammering every remaining library endpoint with HTTP 429.
-                playlistsError = "Spotify ограничил запросы (HTTP 429). Медиатека сохранена; повторная загрузка будет позже.";
-                SpotifyPanelMod.say(playlistsError + " Подожди и не запускай /spotify login повторно.");
+                playlistsError = apiCooldownMessage(System.currentTimeMillis());
+                SpotifyPanelMod.say(playlistsError + " Медиатека сохранена; повторная загрузка будет позже.");
                 return;
             }
         }
@@ -2622,8 +2732,8 @@ public final class SpotifyClient {
             if (retryAfterMs > 0) {
                 // Spotify applies a shared API rate limit. Stop this refresh immediately
                 // instead of hammering every remaining library endpoint with HTTP 429.
-                playlistsError = "Spotify ограничил запросы (HTTP 429). Медиатека сохранена; повторная загрузка будет позже.";
-                SpotifyPanelMod.say(playlistsError + " Подожди и не запускай /spotify login повторно.");
+                playlistsError = apiCooldownMessage(System.currentTimeMillis());
+                SpotifyPanelMod.say(playlistsError + " Медиатека сохранена; повторная загрузка будет позже.");
                 return;
             }
         }
@@ -2634,12 +2744,23 @@ public final class SpotifyClient {
             Playlist p = null;
             try {
                 HttpResponse<String> r = send("GET", "/playlists/" + id, null);
+                if (r.statusCode() == 429) {
+                    playlistsError = api429Message(r.body());
+                    SpotifyPanelMod.say(playlistsError + " Медиатека сохранена; повторная загрузка будет позже.");
+                    return;
+                }
                 if (r.statusCode() == 200) {
                     JsonObject detail = JsonParser.parseString(r.body()).getAsJsonObject();
                     p = parsePlaylist(detail);
                     updatePlaylistSnapshot(id, str(detail, "snapshot_id"));
                 }
-            } catch (Exception ignored) {}
+            } catch (Exception e) {
+                if (retryAfterMs > 0) {
+                    playlistsError = apiCooldownMessage(System.currentTimeMillis());
+                    SpotifyPanelMod.say(playlistsError + " Медиатека сохранена; повторная загрузка будет позже.");
+                    return;
+                }
+            }
             if (p == null) p = new Playlist(id, "Плейлист " + id.substring(0, Math.min(6, id.length())), "", 0, "", "spotify:playlist:" + id);
             playlistOnly.add(p);
             all.add(asEntry(p));
@@ -2790,12 +2911,16 @@ public final class SpotifyClient {
             String separator = endpoint.contains("?") ? "&" : "?";
             HttpResponse<String> r = send("GET", endpoint + separator + "limit=50&offset=" + offset, null);
             if (r.statusCode() != 200) {
-                String detail = apiMessage(r.body());
-                String prefix = offset == 0
-                        ? "Не удалось загрузить содержимое: HTTP "
-                        : "Не удалось загрузить оставшиеся элементы: HTTP ";
-                itemErrors.put(key, prefix + r.statusCode()
-                        + (detail.isEmpty() ? "" : " — " + detail));
+                if (r.statusCode() == 429) {
+                    itemErrors.put(key, api429Message(r.body()));
+                } else {
+                    String detail = apiMessage(r.body());
+                    String prefix = offset == 0
+                            ? "Не удалось загрузить содержимое: HTTP "
+                            : "Не удалось загрузить оставшиеся элементы: HTTP ";
+                    itemErrors.put(key, prefix + r.statusCode()
+                            + (detail.isEmpty() ? "" : " — " + detail));
+                }
                 failed = true;
                 break;
             }
@@ -3473,7 +3598,7 @@ public final class SpotifyClient {
                 revert();
                 return false;
             } else if (sc == 429) {
-                err.accept("Spotify временно ограничил запросы. Подожди перед повторной попыткой.");
+                err.accept(api429Message(r.body()));
                 revert();
                 return false;
             } else if (sc >= 300) {
