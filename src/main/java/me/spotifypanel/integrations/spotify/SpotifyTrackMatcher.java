@@ -1,4 +1,4 @@
-package me.spotifypanel;
+package me.spotifypanel.integrations.spotify;
 
 import java.text.Normalizer;
 import java.util.HashSet;

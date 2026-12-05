@@ -1,4 +1,4 @@
-package me.spotifypanel;
+package me.spotifypanel.integrations.spotify;
 
 /** Small state holder for the panel's append-only search field and Ctrl+A selection. */
 final class SearchTextEditor {

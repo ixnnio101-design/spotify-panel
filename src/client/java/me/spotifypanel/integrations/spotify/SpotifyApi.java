@@ -1,4 +1,4 @@
-package me.spotifypanel;
+package me.spotifypanel.integrations.spotify;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;

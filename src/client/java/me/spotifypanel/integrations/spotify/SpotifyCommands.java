@@ -1,5 +1,6 @@
-package me.spotifypanel;
+package me.spotifypanel.integrations.spotify;
 
+import me.spotifypanel.SpotifyPanelMod;
 import com.mojang.brigadier.arguments.IntegerArgumentType;
 import com.mojang.brigadier.arguments.StringArgumentType;
 import net.fabricmc.fabric.api.client.command.v2.ClientCommandManager;

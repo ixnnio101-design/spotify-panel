@@ -1,4 +1,4 @@
-package me.spotifypanel;
+package me.spotifypanel.integrations.spotify;
 
 import javax.crypto.Cipher;
 import javax.crypto.spec.GCMParameterSpec;

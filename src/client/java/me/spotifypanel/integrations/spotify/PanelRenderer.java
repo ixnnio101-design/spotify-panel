@@ -1,5 +1,6 @@
-package me.spotifypanel;
+package me.spotifypanel.integrations.spotify;
 
+import me.spotifypanel.SpotifyPanelMod;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.font.TextRenderer;
 import net.minecraft.client.gui.DrawContext;
