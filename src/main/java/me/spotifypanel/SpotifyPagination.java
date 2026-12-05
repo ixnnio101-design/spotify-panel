@@ -29,7 +29,7 @@ final class SpotifyPagination {
                 Matcher matcher = OFFSET_PARAMETER.matcher(query);
                 if (matcher.find()) next = Long.parseLong(matcher.group(1));
             }
-        } catch (IllegalArgumentException | NumberFormatException invalidNextLink) {
+        } catch (IllegalArgumentException invalidNextLink) {
             throw new IOException("Spotify returned an invalid pagination link", invalidNextLink);
         }
 

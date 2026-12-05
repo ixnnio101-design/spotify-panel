@@ -1497,8 +1497,8 @@ public final class SpotifyClient {
             if (retryAfterMs > 0) {
                 // Spotify applies a shared API rate limit. Stop this refresh immediately
                 // instead of hammering every remaining library endpoint with HTTP 429.
-                playlistsError = "Spotify ограничил запросы (HTTP 429). Медиатека сохранена; повторная загрузка будет позже.";
-                SpotifyPanelMod.say(playlistsError + " Подожди и не запускай /spotify login повторно.");
+                playlistsError = api.cooldownMessage() + " Медиатека сохранена; повторная загрузка будет позже.";
+                SpotifyPanelMod.say(playlistsError);
                 return;
             }
         }
@@ -1515,8 +1515,8 @@ public final class SpotifyClient {
             if (retryAfterMs > 0) {
                 // Spotify applies a shared API rate limit. Stop this refresh immediately
                 // instead of hammering every remaining library endpoint with HTTP 429.
-                playlistsError = "Spotify ограничил запросы (HTTP 429). Медиатека сохранена; повторная загрузка будет позже.";
-                SpotifyPanelMod.say(playlistsError + " Подожди и не запускай /spotify login повторно.");
+                playlistsError = api.cooldownMessage() + " Медиатека сохранена; повторная загрузка будет позже.";
+                SpotifyPanelMod.say(playlistsError);
                 return;
             }
         }
@@ -1533,8 +1533,8 @@ public final class SpotifyClient {
             if (retryAfterMs > 0) {
                 // Spotify applies a shared API rate limit. Stop this refresh immediately
                 // instead of hammering every remaining library endpoint with HTTP 429.
-                playlistsError = "Spotify ограничил запросы (HTTP 429). Медиатека сохранена; повторная загрузка будет позже.";
-                SpotifyPanelMod.say(playlistsError + " Подожди и не запускай /spotify login повторно.");
+                playlistsError = api.cooldownMessage() + " Медиатека сохранена; повторная загрузка будет позже.";
+                SpotifyPanelMod.say(playlistsError);
                 return;
             }
         }
@@ -1558,8 +1558,8 @@ public final class SpotifyClient {
             if (retryAfterMs > 0) {
                 // Spotify applies a shared API rate limit. Stop this refresh immediately
                 // instead of hammering every remaining library endpoint with HTTP 429.
-                playlistsError = "Spotify ограничил запросы (HTTP 429). Медиатека сохранена; повторная загрузка будет позже.";
-                SpotifyPanelMod.say(playlistsError + " Подожди и не запускай /spotify login повторно.");
+                playlistsError = api.cooldownMessage() + " Медиатека сохранена; повторная загрузка будет позже.";
+                SpotifyPanelMod.say(playlistsError);
                 return;
             }
         }
@@ -1576,8 +1576,8 @@ public final class SpotifyClient {
             if (retryAfterMs > 0) {
                 // Spotify applies a shared API rate limit. Stop this refresh immediately
                 // instead of hammering every remaining library endpoint with HTTP 429.
-                playlistsError = "Spotify ограничил запросы (HTTP 429). Медиатека сохранена; повторная загрузка будет позже.";
-                SpotifyPanelMod.say(playlistsError + " Подожди и не запускай /spotify login повторно.");
+                playlistsError = api.cooldownMessage() + " Медиатека сохранена; повторная загрузка будет позже.";
+                SpotifyPanelMod.say(playlistsError);
                 return;
             }
         }
@@ -1605,8 +1605,8 @@ public final class SpotifyClient {
             if (retryAfterMs > 0) {
                 // Spotify applies a shared API rate limit. Stop this refresh immediately
                 // instead of hammering every remaining library endpoint with HTTP 429.
-                playlistsError = "Spotify ограничил запросы (HTTP 429). Медиатека сохранена; повторная загрузка будет позже.";
-                SpotifyPanelMod.say(playlistsError + " Подожди и не запускай /spotify login повторно.");
+                playlistsError = api.cooldownMessage() + " Медиатека сохранена; повторная загрузка будет позже.";
+                SpotifyPanelMod.say(playlistsError);
                 return;
             }
         }
@@ -1623,8 +1623,8 @@ public final class SpotifyClient {
             if (retryAfterMs > 0) {
                 // Spotify applies a shared API rate limit. Stop this refresh immediately
                 // instead of hammering every remaining library endpoint with HTTP 429.
-                playlistsError = "Spotify ограничил запросы (HTTP 429). Медиатека сохранена; повторная загрузка будет позже.";
-                SpotifyPanelMod.say(playlistsError + " Подожди и не запускай /spotify login повторно.");
+                playlistsError = api.cooldownMessage() + " Медиатека сохранена; повторная загрузка будет позже.";
+                SpotifyPanelMod.say(playlistsError);
                 return;
             }
         }

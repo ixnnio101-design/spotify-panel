@@ -57,3 +57,9 @@ Clicking a playlist icon opens the playlist and starts its first available track
 ### Lyrics providers
 
 LiriQo, Lyrica and Better Lyrics are queried concurrently. The panel accepts timestamped lines only and keeps up to 200 found synced results in a bounded RAM LRU cache (approximately 8 MB maximum); returning to a cached track displays its lyrics without another provider request. Lyrics are never written to the SSD cache. Before public distribution, verify the rights and terms needed to display lyrics returned by third-party providers.
+
+## Refresh-token storage
+
+The refresh token is stored encrypted in `config/spotifypanel.json` using AES-GCM. The encryption key is kept in the sidecar file `config/.spotify-panel-token.key`, with owner-only POSIX permissions where the filesystem supports them. Existing plaintext configurations are migrated automatically when they are loaded.
+
+This protects the token from casual disclosure when only the JSON file is copied. It is **not** equivalent to Windows Credential Manager, macOS Keychain, or a Linux secret service: anyone who obtains both files under the same user account can decrypt the token. Do not share either file.
