@@ -474,11 +474,11 @@ public final class WorldPanel {
                     (2.0 - horizontalDistance) / 2.0));
             boolean edgeAimActive = Double.isFinite(crosshairAimU) && horizontalDistance <= 2.0;
             double edgeDistanceFactor = Math.max(0.0, Math.min(1.0,
-                    (2.0 - horizontalDistance) / 2.0));
+                    (2.0 - horizontalDistance) / 1.5));
             // At 2 blocks the edge response starts at 45% / 15 degrees.
-            // Both values then increase smoothly to 55% / 18 degrees up close.
-            double edgeReaction = 0.45 + 0.10 * edgeDistanceFactor;
-            double edgeMaxAngle = 15.0 + 3.0 * edgeDistanceFactor;
+            // It rises smoothly to 60% / 20 degrees by 0.5 blocks, then stays capped.
+            double edgeReaction = 0.45 + 0.15 * edgeDistanceFactor;
+            double edgeMaxAngle = 15.0 + 5.0 * edgeDistanceFactor;
             if (horizontalDistance > 1.0e-4 && (yawCloseFactor > 0.0 || edgeAimActive)) {
                 double targetFacingYaw = Math.toDegrees(Math.atan2(toPlayerX, -toPlayerZ));
 
