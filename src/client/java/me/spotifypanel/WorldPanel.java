@@ -472,13 +472,19 @@ public final class WorldPanel {
             // as the player approaches. It reaches full strength at the panel.
             double yawCloseFactor = Math.max(0.0, Math.min(1.0,
                     (2.0 - horizontalDistance) / 2.0));
-            if (horizontalDistance > 1.0e-4 && yawCloseFactor > 0.0) {
+            boolean edgeAimActive = Double.isFinite(crosshairAimU) && horizontalDistance <= 2.0;
+            double edgeDistanceFactor = Math.max(0.0, Math.min(1.0,
+                    (2.0 - horizontalDistance) / 2.0));
+            // Edge response is already 45% at exactly 2 blocks, then grows to 100%
+            // as the player approaches. The maximum edge deflection remains 15 degrees.
+            double edgeReaction = 0.45 + 0.55 * edgeDistanceFactor;
+            if (horizontalDistance > 1.0e-4 && (yawCloseFactor > 0.0 || edgeAimActive)) {
                 double targetFacingYaw = Math.toDegrees(Math.atan2(toPlayerX, -toPlayerZ));
 
                 // When the crosshair is on the panel, bias the facing direction
-                // toward the camera-to-aimed-point line. This response is available
-                // throughout the same 2-block locked-rotation range.
-                if (Double.isFinite(crosshairAimU) && horizontalDistance <= 2.0) {
+                // toward the camera-to-aimed-point line. At 2 blocks the response
+                // is already 45%; it becomes stronger as the player gets closer.
+                if (edgeAimActive) {
                     double currentYawRad = Math.toRadians(lockedFacingYaw);
                     double edgeWx = -Math.cos(currentYawRad);
                     double edgeWz = -Math.sin(currentYawRad);
@@ -488,7 +494,7 @@ public final class WorldPanel {
                     double edgeFacingYaw = Math.toDegrees(Math.atan2(edgeToCameraX, -edgeToCameraZ));
                     double edgeYawError = ((edgeFacingYaw - targetFacingYaw + 540.0) % 360.0) - 180.0;
                     targetFacingYaw += Math.max(-15.0, Math.min(15.0,
-                            edgeYawError * 0.45 * yawCloseFactor));
+                            edgeYawError * edgeReaction));
                 }
 
                 if (!lockedFacingInitialized) {
@@ -496,7 +502,9 @@ public final class WorldPanel {
                     lockedFacingInitialized = true;
                 } else {
                     double facingError = ((targetFacingYaw - lockedFacingYaw + 540.0) % 360.0) - 180.0;
-                    double yawResponse = 1.0 - Math.exp(-facingDt * 16.0 * yawCloseFactor);
+                    double facingResponseFactor = Math.max(yawCloseFactor,
+                            edgeAimActive ? 0.45 : 0.0);
+                    double yawResponse = 1.0 - Math.exp(-facingDt * 16.0 * facingResponseFactor);
                     lockedFacingYaw += facingError * yawResponse;
                 }
             }
