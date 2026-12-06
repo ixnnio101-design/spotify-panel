@@ -1,5 +1,7 @@
 package me.spotifypanel.spotify;
 
+import me.spotifypanel.SpotifyPanelMod;
+
 import java.net.InetSocketAddress;
 import java.net.ProxySelector;
 import java.net.http.HttpClient;

@@ -1,4 +1,6 @@
-package me.spotifypanel.spotify;
+package me.spotifypanel;
+
+import me.spotifypanel.spotify.SpotifyClient;
 
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.font.TextRenderer;

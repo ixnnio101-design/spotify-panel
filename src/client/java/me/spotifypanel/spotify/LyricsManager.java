@@ -1,4 +1,6 @@
 package me.spotifypanel.spotify;
+
+import me.spotifypanel.SpotifyPanelMod;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;

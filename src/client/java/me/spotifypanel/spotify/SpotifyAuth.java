@@ -1,5 +1,8 @@
 package me.spotifypanel.spotify;
 
+import me.spotifypanel.Config;
+import me.spotifypanel.SpotifyPanelMod;
+
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import net.minecraft.client.MinecraftClient;

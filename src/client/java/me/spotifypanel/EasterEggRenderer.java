@@ -1,4 +1,6 @@
-package me.spotifypanel.spotify;
+package me.spotifypanel;
+
+import me.spotifypanel.spotify.SpotifyClient;
 
 import net.fabricmc.fabric.api.client.rendering.v1.world.WorldRenderContext;
 import net.fabricmc.fabric.api.client.rendering.v1.world.WorldRenderEvents;

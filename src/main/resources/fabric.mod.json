@@ -12,7 +12,7 @@
 	"environment": "client",
 	"entrypoints": {
 		"client": [
-			"me.spotifypanel.spotify.SpotifyPanelMod"
+			"me.spotifypanel.SpotifyPanelMod"
 		]
 	},
 	"depends": {
