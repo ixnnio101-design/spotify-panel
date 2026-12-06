@@ -46,12 +46,11 @@ public final class EasterEggRenderer {
 
     private static final long FADE_IN_MS = 180L;
     private static final long FADE_OUT_MS = 160L;
-    private static final int TARGET_FPS = 30;
-    private static final double SKY_RADIUS = 192.0;
-    private static final double PATCH_WIDTH = Math.toRadians(52.0);
-    private static final double PATCH_HEIGHT = Math.toRadians(40.0);
-    private static final int PATCH_COLUMNS = 18;
-    private static final int PATCH_ROWS = 14;
+    // The animation is a flat, distant sky sign. Its world-space position is
+    // captured once when the first cue appears and never follows the camera.
+    private static final double SKY_DISTANCE = 240.0;
+    private static final double PATCH_WIDTH = 150.0;
+    private static final double PATCH_HEIGHT = 112.0;
     private static final double SKY_ELEVATION = Math.toRadians(22.0);
 
     // RGB565 is used to keep the decoded 197-frame animation's RAM footprint bounded.
@@ -68,6 +67,7 @@ public final class EasterEggRenderer {
     private static Vec3d skyForward;
     private static Vec3d skyRight;
     private static Vec3d skyUp;
+    private static Vec3d skyCenter;
 
     private EasterEggRenderer() {}
 
@@ -96,6 +96,7 @@ public final class EasterEggRenderer {
         if (trackUri != null && !trackUri.isBlank() && !trackUri.equals(capturedTrackUri)) {
             capturedTrackUri = trackUri;
             skyBasisCaptured = false;
+            skyCenter = null;
         }
 
         boolean targetTrack = isTargetTrackPlaying(snapshot);
@@ -109,8 +110,9 @@ public final class EasterEggRenderer {
 
         long cueStart = cue[0];
         long cueEnd = cue[1];
+        Vec3d cameraPos = context.worldState().cameraRenderState.pos;
         if (!skyBasisCaptured) {
-            captureSkyBasis(client);
+            captureSkyBasis(client, cameraPos);
             skyBasisCaptured = true;
         }
         if (activeCueStart != cueStart) {
@@ -128,15 +130,14 @@ public final class EasterEggRenderer {
             return;
         }
 
-        long elapsedMs = Math.max(0L, progressMs - cueStart);
-        int frameIndex = (int) ((elapsedMs * TARGET_FPS / 1_000L) % framePixels.length);
+        int frameIndex = EasterEggBeatClock.frameIndexAt(progressMs, cueStart, framePixels.length);
         if (frameIndex != uploadedFrame) {
             uploadFrame(frameIndex);
             uploadedFrame = frameIndex;
         }
 
         int alpha = (int) Math.round(255.0 * alphaProgress);
-        renderSkyPatch(context, alpha);
+        renderSkyPatch(context, cameraPos, alpha);
     }
 
     private static long[] findCueWindow(long progressMs) {
@@ -169,8 +170,11 @@ public final class EasterEggRenderer {
                 && artists.contains("toy-box");
     }
 
-    /** Capture the compass direction once for this track; the patch no longer follows the camera. */
-    private static void captureSkyBasis(MinecraftClient client) {
+    /**
+     * Capture one fixed point in the world sky. The texture is not camera-locked:
+     * after this point is chosen, turning or walking cannot move it with the player.
+     */
+    private static void captureSkyBasis(MinecraftClient client, Vec3d cameraPos) {
         double yaw = Math.toRadians(client.gameRenderer.getCamera().getYaw());
         double sinYaw = Math.sin(yaw);
         double cosYaw = Math.cos(yaw);
@@ -180,6 +184,7 @@ public final class EasterEggRenderer {
         skyForward = new Vec3d(-sinYaw * cosElevation, sinElevation, cosYaw * cosElevation);
         skyRight = new Vec3d(-cosYaw, 0.0, -sinYaw);
         skyUp = new Vec3d(sinYaw * sinElevation, cosElevation, -cosYaw * sinElevation);
+        skyCenter = cameraPos.add(skyForward.multiply(SKY_DISTANCE));
     }
 
     private static boolean ensureGifLoaded() {
@@ -356,55 +361,45 @@ public final class EasterEggRenderer {
         texture.upload();
     }
 
-    private static void renderSkyPatch(WorldRenderContext context, int alpha) {
-        if (skyForward == null || skyRight == null || skyUp == null) return;
+    private static void renderSkyPatch(WorldRenderContext context, Vec3d cameraPos, int alpha) {
+        if (skyForward == null || skyRight == null || skyUp == null || skyCenter == null) return;
+
+        double halfWidth = PATCH_WIDTH * 0.5;
+        double halfHeight = PATCH_HEIGHT * 0.5;
+        Vec3d topLeft = skyCenter.subtract(skyRight.multiply(halfWidth))
+                .add(skyUp.multiply(halfHeight));
+        Vec3d bottomLeft = skyCenter.subtract(skyRight.multiply(halfWidth))
+                .subtract(skyUp.multiply(halfHeight));
+        Vec3d bottomRight = skyCenter.add(skyRight.multiply(halfWidth))
+                .subtract(skyUp.multiply(halfHeight));
+        Vec3d topRight = skyCenter.add(skyRight.multiply(halfWidth))
+                .add(skyUp.multiply(halfHeight));
 
         MatrixStack matrices = context.matrices();
         matrices.push();
+        // This is world geometry, not camera-relative geometry. Translate the
+        // render matrix by the camera position exactly as the world-space panel does.
+        matrices.translate(-cameraPos.x, -cameraPos.y, -cameraPos.z);
         Matrix4f matrix = matrices.peek().getPositionMatrix();
         VertexConsumer vertices = context.consumers()
                 .getBuffer(RenderLayers.entityTranslucent(TEXTURE_ID));
 
-        for (int row = 0; row < PATCH_ROWS; row++) {
-            double v0 = row / (double) PATCH_ROWS;
-            double v1 = (row + 1) / (double) PATCH_ROWS;
-            for (int column = 0; column < PATCH_COLUMNS; column++) {
-                double u0 = column / (double) PATCH_COLUMNS;
-                double u1 = (column + 1) / (double) PATCH_COLUMNS;
-
-                vertex(vertices, matrix, skyPoint(u0, v0), (float) u0, (float) (1.0 - v0), alpha);
-                vertex(vertices, matrix, skyPoint(u1, v0), (float) u1, (float) (1.0 - v0), alpha);
-                vertex(vertices, matrix, skyPoint(u1, v1), (float) u1, (float) (1.0 - v1), alpha);
-                vertex(vertices, matrix, skyPoint(u0, v1), (float) u0, (float) (1.0 - v1), alpha);
-            }
-        }
+        // One quad keeps every pixel on the same plane. Reversed winding points
+        // the front face toward the camera position captured when the cue began.
+        vertex(vertices, matrix, topLeft, 0.0f, 0.0f, alpha);
+        vertex(vertices, matrix, bottomLeft, 0.0f, 1.0f, alpha);
+        vertex(vertices, matrix, bottomRight, 1.0f, 1.0f, alpha);
+        vertex(vertices, matrix, topRight, 1.0f, 0.0f, alpha);
         matrices.pop();
     }
 
-    private static SkyVertex skyPoint(double u, double v) {
-        double longitude = (u - 0.5) * PATCH_WIDTH;
-        double latitude = (0.5 - v) * PATCH_HEIGHT;
-        double forward = Math.cos(longitude) * Math.cos(latitude);
-        double right = Math.sin(longitude) * Math.cos(latitude);
-        double up = Math.sin(latitude);
-
-        double x = skyForward.x * forward + skyRight.x * right + skyUp.x * up;
-        double y = skyForward.y * forward + skyRight.y * right + skyUp.y * up;
-        double z = skyForward.z * forward + skyRight.z * right + skyUp.z * up;
-        Vec3d position = new Vec3d(x * SKY_RADIUS, y * SKY_RADIUS, z * SKY_RADIUS);
-        return new SkyVertex(position, -x, -y, -z);
-    }
-
-    private static void vertex(VertexConsumer vertices, Matrix4f matrix, SkyVertex point,
+    private static void vertex(VertexConsumer vertices, Matrix4f matrix, Vec3d position,
                                float u, float v, int alpha) {
-        Vec3d position = point.position();
         vertices.vertex(matrix, (float) position.x, (float) position.y, (float) position.z)
                 .color(255, 255, 255, alpha)
                 .texture(u, v)
                 .overlay(OverlayTexture.DEFAULT_UV)
                 .light(LightmapTextureManager.MAX_LIGHT_COORDINATE)
-                .normal((float) point.nx(), (float) point.ny(), (float) point.nz());
+                .normal((float) -skyForward.x, (float) -skyForward.y, (float) -skyForward.z);
     }
-
-    private record SkyVertex(Vec3d position, double nx, double ny, double nz) {}
 }
