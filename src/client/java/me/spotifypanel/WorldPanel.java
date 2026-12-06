@@ -91,10 +91,8 @@ public final class WorldPanel {
     private static final double MODEL_OVERLAY_X = -0.28;
     private static final double MODEL_CENTER_Y = 7.0;
 
-    // In first person, use the interpolated render-camera position as the anchor point.
-    // This carries the panel along with vanilla camera bob while retaining body-yaw orientation,
-    // so it remains a 3D world object in front of the player instead of becoming a flat HUD.
-    private static final double CAMERA_Y_OFFSET = -0.34;
+    // Attach the panel to the interpolated player body in every perspective.
+    // Camera position is reserved for view projection and mouse-ray calculations.
     private static final double AHEAD = 1.0;
     private static final int FULL_BRIGHT = LightmapTextureManager.MAX_LIGHT_COORDINATE;
 
@@ -434,14 +432,12 @@ public final class WorldPanel {
         }
         lastBodyYawUpdateNs = now;
 
-        boolean firstPerson = mc.options.getPerspective().isFirstPerson();
-        Vec3d anchor = firstPerson ? cameraPos : body;
-        // In normal mode the panel follows the player's body as before.
+        // The panel position follows the body, not the camera or head.
         double followRad = Math.toRadians(smoothedBodyYaw);
         double followFx = -Math.sin(followRad), followFz = Math.cos(followRad);
-        double cx = anchor.x + followFx * AHEAD;
-        double cz = anchor.z + followFz * AHEAD;
-        double centerY = firstPerson ? cameraPos.y + CAMERA_Y_OFFSET : body.y + 1.28;
+        double cx = body.x + followFx * AHEAD;
+        double cz = body.z + followFz * AHEAD;
+        double centerY = body.y + 1.28;
 
         double panelYaw = smoothedBodyYaw;
         if (interactionMode) {
@@ -452,17 +448,23 @@ public final class WorldPanel {
                 lockedZ = cz;
                 lockedPositionSet = true;
                 lockCapturePending = false;
-                lockedFacingYaw = smoothedBodyYaw;
+                // Initialize the locked facing from the exact body-to-panel direction.
+                // This avoids inheriting a stale camera/body angle after a rapid turn.
+                double initialToPlayerX = body.x - lockedX;
+                double initialToPlayerZ = body.z - lockedZ;
+                lockedFacingYaw = Math.hypot(initialToPlayerX, initialToPlayerZ) > 1.0e-4
+                        ? Math.toDegrees(Math.atan2(initialToPlayerX, -initialToPlayerZ))
+                        : targetBodyYaw;
                 lockedPitch = 0.0;
                 crosshairAimU = Double.NaN;
                 lockedFacingInitialized = true;
                 lastLockedFacingNs = now;
             }
 
-            // Keep the panel center fixed. Its front tracks the camera horizontally;
-            // inside close range it also pitches upward toward the player's eye position.
-            double toPlayerX = cameraPos.x - lockedX;
-            double toPlayerZ = cameraPos.z - lockedZ;
+            // Keep the panel center fixed. Its front faces the player's BODY position,
+            // so turning the camera in place cannot make the panel spin around.
+            double toPlayerX = body.x - lockedX;
+            double toPlayerZ = body.z - lockedZ;
             double horizontalDistance = Math.hypot(toPlayerX, toPlayerZ);
             double facingDt = Math.min(0.1, Math.max(0.0,
                     (now - lastLockedFacingNs) / 1_000_000_000.0));
