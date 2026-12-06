@@ -1,4 +1,4 @@
-package me.spotifypanel;
+package me.spotifypanel.spotify.spotify;
 
 import java.net.InetSocketAddress;
 import java.net.ProxySelector;

@@ -1,4 +1,4 @@
-package me.spotifypanel;
+package me.spotifypanel.spotify.spotify;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
@@ -32,8 +32,8 @@ import javax.xml.parsers.DocumentBuilderFactory;
 import org.w3c.dom.Element;
 import org.w3c.dom.NodeList;
 import org.xml.sax.InputSource;
-import static me.spotifypanel.SpotifyClient.*;
-import static me.spotifypanel.SpotifyData.*;
+import static me.spotifypanel.spotify.SpotifyClient.*;
+import static me.spotifypanel.spotify.SpotifyData.*;
 public final class LyricsManager {
  private static final Logger LOG=LoggerFactory.getLogger("spotifypanel");
     /** Команды управления идут строго по очереди, чтобы громкость/перемотка не приходили в перепутанном порядке. */

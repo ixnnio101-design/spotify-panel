@@ -1,9 +1,9 @@
-package me.spotifypanel;
+package me.spotifypanel.spotify.spotify;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
-import me.spotifypanel.SpotifyClient.Item;
+import me.spotifypanel.spotify.SpotifyClient.Item;
 final class SpotifyData {
  private static final int RAW_SIZE=256;private SpotifyData(){}
  static String encodeQuery(String value){return URLEncoder.encode(value==null?"":value,StandardCharsets.UTF_8);}

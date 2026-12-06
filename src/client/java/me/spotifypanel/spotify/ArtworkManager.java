@@ -1,4 +1,4 @@
-package me.spotifypanel;
+package me.spotifypanel.spotify.spotify;
 import net.minecraft.client.texture.NativeImage;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;

@@ -1,4 +1,4 @@
-package me.spotifypanel;
+package me.spotifypanel.spotify.spotify;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
@@ -19,8 +19,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.util.function.UnaryOperator;
-import static me.spotifypanel.SpotifyClient.*;
-import static me.spotifypanel.SpotifyData.*;
+import static me.spotifypanel.spotify.SpotifyClient.*;
+import static me.spotifypanel.spotify.SpotifyData.*;
 public final class PlaybackController {
  private static final Logger LOG=LoggerFactory.getLogger("spotifypanel");
  private final SpotifyAuth auth;

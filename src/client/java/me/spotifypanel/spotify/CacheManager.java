@@ -1,4 +1,4 @@
-package me.spotifypanel;
+package me.spotifypanel.spotify.spotify;
 
 import net.fabricmc.loader.api.FabricLoader;
 import org.slf4j.Logger;
