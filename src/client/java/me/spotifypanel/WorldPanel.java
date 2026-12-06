@@ -432,6 +432,12 @@ public final class WorldPanel {
         }
         lastBodyYawUpdateNs = now;
 
+        // Let the panel respond subtly to head look without inheriting the full camera turn.
+        // Body yaw remains the primary orientation; only a small, clamped part of the
+        // head-to-body yaw difference is added.
+        double headYawError = ((player.getYaw() - targetBodyYaw + 540.0) % 360.0) - 180.0;
+        double headLookOffset = Math.max(-9.0, Math.min(9.0, headYawError * 0.22));
+
         // The panel position follows the body, not the camera or head.
         double followRad = Math.toRadians(smoothedBodyYaw);
         double followFx = -Math.sin(followRad), followFz = Math.cos(followRad);
@@ -439,7 +445,7 @@ public final class WorldPanel {
         double cz = body.z + followFz * AHEAD;
         double centerY = body.y + 1.28;
 
-        double panelYaw = smoothedBodyYaw;
+        double panelYaw = smoothedBodyYaw + headLookOffset;
         if (interactionMode) {
             // Capture the current follow position exactly once when the mode is enabled.
             if (lockCapturePending || !lockedPositionSet) {
@@ -468,8 +474,13 @@ public final class WorldPanel {
             double horizontalDistance = Math.hypot(toPlayerX, toPlayerZ);
             double facingDt = Math.min(0.1, Math.max(0.0,
                     (now - lastLockedFacingNs) / 1_000_000_000.0));
-            if (horizontalDistance > 1.0e-4) {
-                double targetFacingYaw = Math.toDegrees(Math.atan2(toPlayerX, -toPlayerZ));
+            // Panel yaw begins following the player inside 2 blocks and reaches
+            // full response at 1.2 blocks, matching the close-range pitch transition.
+            double yawCloseFactor = Math.max(0.0, Math.min(1.0,
+                    (2.0 - horizontalDistance) / 0.8));
+            if (horizontalDistance > 1.0e-4 && yawCloseFactor > 0.0) {
+                double targetFacingYaw = Math.toDegrees(Math.atan2(toPlayerX, -toPlayerZ))
+                        + headLookOffset;
 
                 // When the crosshair is near a side edge at close range, bias the
                 // facing direction slightly toward the camera-to-edge line. This
@@ -485,7 +496,8 @@ public final class WorldPanel {
                     double edgeFacingYaw = Math.toDegrees(Math.atan2(edgeToCameraX, -edgeToCameraZ));
                     double edgeYawError = ((edgeFacingYaw - targetFacingYaw + 540.0) % 360.0) - 180.0;
                     double edgeFactor = Math.max(0.0, Math.min(1.0, (1.5 - horizontalDistance) / 0.5));
-                    targetFacingYaw += Math.max(-8.0, Math.min(8.0, edgeYawError * 0.20 * edgeFactor));
+                    targetFacingYaw += Math.max(-8.0, Math.min(8.0,
+                            edgeYawError * 0.20 * edgeFactor * yawCloseFactor));
                 }
 
                 if (!lockedFacingInitialized) {
@@ -493,7 +505,8 @@ public final class WorldPanel {
                     lockedFacingInitialized = true;
                 } else {
                     double facingError = ((targetFacingYaw - lockedFacingYaw + 540.0) % 360.0) - 180.0;
-                    lockedFacingYaw += facingError * (1.0 - Math.exp(-facingDt * 16.0));
+                    double yawResponse = 1.0 - Math.exp(-facingDt * 16.0 * yawCloseFactor);
+                    lockedFacingYaw += facingError * yawResponse;
                 }
             }
 
