@@ -486,8 +486,8 @@ public final class WorldPanel {
                     double edgeToCameraZ = cameraPos.z - (lockedZ + edgeWz * aimedLocalX);
                     double edgeFacingYaw = Math.toDegrees(Math.atan2(edgeToCameraX, -edgeToCameraZ));
                     double edgeYawError = ((edgeFacingYaw - targetFacingYaw + 540.0) % 360.0) - 180.0;
-                    targetFacingYaw += Math.max(-15.0, Math.min(15.0,
-                            edgeYawError * 0.45 * yawCloseFactor));
+                    targetFacingYaw += Math.max(-18.0, Math.min(18.0,
+                            edgeYawError * 0.55 * yawCloseFactor));
                 }
 
                 if (!lockedFacingInitialized) {
