@@ -468,9 +468,10 @@ public final class WorldPanel {
             double horizontalDistance = Math.hypot(toPlayerX, toPlayerZ);
             double facingDt = Math.min(0.1, Math.max(0.0,
                     (now - lastLockedFacingNs) / 1_000_000_000.0));
-            // Locked horizontal rotation switches on at exactly 2 blocks.
-            // There is no second distance threshold or distance-based ramp.
-            double yawCloseFactor = horizontalDistance <= 2.0 ? 1.0 : 0.0;
+            // Horizontal rotation starts at 2 blocks and smoothly gains strength
+            // as the player approaches. It reaches full strength at the panel.
+            double yawCloseFactor = Math.max(0.0, Math.min(1.0,
+                    (2.0 - horizontalDistance) / 2.0));
             if (horizontalDistance > 1.0e-4 && yawCloseFactor > 0.0) {
                 double targetFacingYaw = Math.toDegrees(Math.atan2(toPlayerX, -toPlayerZ));
 
