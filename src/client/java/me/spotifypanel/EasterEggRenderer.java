@@ -46,9 +46,10 @@ public final class EasterEggRenderer {
 
     private static final long FADE_IN_MS = 180L;
     private static final long FADE_OUT_MS = 160L;
-    // The animation is displayed as a small, flat sign anchored in the world.
-    private static final double DISPLAY_DISTANCE = 240.0;
-    private static final double DISPLAY_WIDTH = 96.0;
+    // Render on a sky dome: camera translation never changes this compass direction,
+    // so the player cannot physically approach or walk through the animation.
+    private static final double DISPLAY_DISTANCE = 512.0;
+    private static final double DISPLAY_WIDTH = 120.0;
     private static final double DISPLAY_ELEVATION = Math.toRadians(22.0);
 
     // Toy-Box - E.T. is approximately 140 BPM. Fifteen beats per GIF loop
@@ -66,7 +67,7 @@ public final class EasterEggRenderer {
     private static int uploadedFrame = -1;
 
     private static long activeCueStart = -1L;
-    private static Vec3d anchorWorldPosition;
+    private static Vec3d anchorDirection;
     private static Vec3d anchorRight;
     private static Vec3d anchorNormal;
     private static Identifier anchorDimension;
@@ -136,7 +137,7 @@ public final class EasterEggRenderer {
         }
 
         int alpha = (int) Math.round(255.0 * alphaProgress);
-        renderFlatPlane(context, alpha, progressMs, client.gameRenderer.getCamera().getCameraPos());
+        renderFlatPlane(context, alpha, progressMs);
     }
 
     private static long[] findCueWindow(long progressMs) {
@@ -169,7 +170,7 @@ public final class EasterEggRenderer {
                 && artists.contains("toy-box");
     }
 
-    /** Place the display once in world coordinates; it no longer follows player movement. */
+    /** Capture one fixed compass direction on the sky dome, not a reachable world coordinate. */
     private static void captureWorldAnchor(MinecraftClient client, Identifier dimension) {
         double yaw = Math.toRadians(client.gameRenderer.getCamera().getYaw());
         double sinYaw = Math.sin(yaw);
@@ -181,13 +182,12 @@ public final class EasterEggRenderer {
 
         Vec3d direction = horizontalForward.multiply(Math.cos(DISPLAY_ELEVATION))
                 .add(0.0, Math.sin(DISPLAY_ELEVATION), 0.0);
-        anchorWorldPosition = client.gameRenderer.getCamera().getCameraPos()
-                .add(direction.multiply(DISPLAY_DISTANCE));
+        anchorDirection = direction.normalize();
         anchorDimension = dimension;
     }
 
     private static void clearWorldAnchor() {
-        anchorWorldPosition = null;
+        anchorDirection = null;
         anchorRight = null;
         anchorNormal = null;
         anchorDimension = null;
@@ -369,9 +369,8 @@ public final class EasterEggRenderer {
         texture.upload();
     }
 
-    private static void renderFlatPlane(WorldRenderContext context, int alpha,
-                                        long progressMs, Vec3d cameraPosition) {
-        if (anchorWorldPosition == null || anchorRight == null || anchorNormal == null) {
+    private static void renderFlatPlane(WorldRenderContext context, int alpha, long progressMs) {
+        if (anchorDirection == null || anchorRight == null || anchorNormal == null) {
             return;
         }
 
@@ -380,7 +379,9 @@ public final class EasterEggRenderer {
         double beatBob = -BEAT_BOB_HEIGHT
                 * (0.5 + 0.5 * Math.cos(2.0 * Math.PI * beatPhase));
 
-        Vec3d center = anchorWorldPosition.add(0.0, beatBob, 0.0).subtract(cameraPosition);
+        // World-render vertices are camera-relative. Rebuild the same sky direction around
+        // the current camera every frame, exactly as a distant celestial object behaves.
+        Vec3d center = anchorDirection.multiply(DISPLAY_DISTANCE).add(0.0, beatBob, 0.0);
         Vec3d right = anchorRight.multiply(DISPLAY_WIDTH * 0.5);
         double aspectRatio = frameWidth > 0 ? frameHeight / (double) frameWidth : 1.0;
         Vec3d up = new Vec3d(0.0, DISPLAY_WIDTH * aspectRatio * 0.5, 0.0);
@@ -396,10 +397,12 @@ public final class EasterEggRenderer {
         VertexConsumer vertices = context.consumers()
                 .getBuffer(RenderLayers.entityTranslucent(TEXTURE_ID));
 
-        vertex(vertices, matrix, topLeft, 0.0f, 1.0f, alpha);
-        vertex(vertices, matrix, topRight, 1.0f, 1.0f, alpha);
-        vertex(vertices, matrix, bottomRight, 1.0f, 0.0f, alpha);
-        vertex(vertices, matrix, bottomLeft, 0.0f, 0.0f, alpha);
+        // NativeImage rows are uploaded top-to-bottom: use V=0 at the top
+        // and V=1 at the bottom to keep the GIF upright.
+        vertex(vertices, matrix, topLeft, 0.0f, 0.0f, alpha);
+        vertex(vertices, matrix, topRight, 1.0f, 0.0f, alpha);
+        vertex(vertices, matrix, bottomRight, 1.0f, 1.0f, alpha);
+        vertex(vertices, matrix, bottomLeft, 0.0f, 1.0f, alpha);
 
         matrices.pop();
     }
