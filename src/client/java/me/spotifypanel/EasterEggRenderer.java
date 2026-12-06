@@ -47,13 +47,15 @@ public final class EasterEggRenderer {
     private static final long FADE_IN_MS = 180L;
     private static final long FADE_OUT_MS = 160L;
     private static final int TARGET_FPS = 30;
-    private static final double SKY_RADIUS = 384.0;
-    private static final double PATCH_SCALE = 0.90;
+    private static final double MAX_SKY_RADIUS = 384.0;
+    private static final double VIEW_DISTANCE_FACTOR = 0.60;
+    private static final double PATCH_SCALE = 0.65;
+    private static final double SKY_RAISE_FACTOR = 0.10;
     private static final double PATCH_WIDTH = Math.toRadians(52.0);
     private static final double PATCH_HEIGHT = Math.toRadians(40.0);
     private static final int PATCH_COLUMNS = 18;
     private static final int PATCH_ROWS = 14;
-    private static final double SKY_ELEVATION = Math.toRadians(30.0);
+    private static final double SKY_ELEVATION = Math.toRadians(22.0);
 
     // RGB565 is used to keep the decoded 197-frame animation's RAM footprint bounded.
     private static volatile short[][] framePixels;
@@ -137,7 +139,7 @@ public final class EasterEggRenderer {
         }
 
         int alpha = (int) Math.round(255.0 * alphaProgress);
-        renderSkyPatch(context, alpha);
+        renderSkyPatch(context, alpha, getSkyRadius(client));
     }
 
     private static long[] findCueWindow(long progressMs) {
@@ -147,6 +149,16 @@ public final class EasterEggRenderer {
             }
         }
         return null;
+    }
+
+    /**
+     * Keep the image inside the client's effective render distance so fog does not
+     * hide it when the player lowers the render-distance setting.
+     */
+    private static double getSkyRadius(MinecraftClient client) {
+        double renderDistanceBlocks = client.options.getClampedViewDistance() * 16.0;
+        return Math.max(12.0,
+                Math.min(MAX_SKY_RADIUS, renderDistanceBlocks * VIEW_DISTANCE_FACTOR));
     }
 
     private static boolean isNight(MinecraftClient client) {
@@ -357,7 +369,7 @@ public final class EasterEggRenderer {
         texture.upload();
     }
 
-    private static void renderSkyPatch(WorldRenderContext context, int alpha) {
+    private static void renderSkyPatch(WorldRenderContext context, int alpha, double skyRadius) {
         if (skyForward == null || skyRight == null || skyUp == null) return;
 
         MatrixStack matrices = context.matrices();
@@ -373,23 +385,26 @@ public final class EasterEggRenderer {
                 double u0 = column / (double) PATCH_COLUMNS;
                 double u1 = (column + 1) / (double) PATCH_COLUMNS;
 
-                vertex(vertices, matrix, skyPoint(u0, v0), (float) u0, (float) (1.0 - v0), alpha);
-                vertex(vertices, matrix, skyPoint(u1, v0), (float) u1, (float) (1.0 - v0), alpha);
-                vertex(vertices, matrix, skyPoint(u1, v1), (float) u1, (float) (1.0 - v1), alpha);
-                vertex(vertices, matrix, skyPoint(u0, v1), (float) u0, (float) (1.0 - v1), alpha);
+                vertex(vertices, matrix, skyPoint(u0, v0, skyRadius), (float) (1.0 - u0), (float) v0, alpha);
+                vertex(vertices, matrix, skyPoint(u1, v0, skyRadius), (float) (1.0 - u1), (float) v0, alpha);
+                vertex(vertices, matrix, skyPoint(u1, v1, skyRadius), (float) (1.0 - u1), (float) v1, alpha);
+                vertex(vertices, matrix, skyPoint(u0, v1, skyRadius), (float) (1.0 - u0), (float) v1, alpha);
             }
         }
         matrices.pop();
     }
 
     /** Build a planar quad perpendicular to the captured sky direction. */
-    private static SkyVertex skyPoint(double u, double v) {
-        double horizontal = (u - 0.5) * 2.0 * SKY_RADIUS
+    private static SkyVertex skyPoint(double u, double v, double skyRadius) {
+        double horizontal = (u - 0.5) * 2.0 * skyRadius
                 * Math.tan(PATCH_WIDTH * 0.5) * PATCH_SCALE;
-        double vertical = (0.5 - v) * 2.0 * SKY_RADIUS
+        double vertical = (0.5 - v) * 2.0 * skyRadius
                 * Math.tan(PATCH_HEIGHT * 0.5) * PATCH_SCALE;
 
-        Vec3d position = skyForward.multiply(SKY_RADIUS)
+        // Translate the whole quad upward along its in-plane vertical axis.
+        // Its facing direction stays unchanged.
+        Vec3d position = skyForward.multiply(skyRadius)
+                .add(skyUp.multiply(skyRadius * SKY_RAISE_FACTOR))
                 .add(skyRight.multiply(horizontal))
                 .add(skyUp.multiply(vertical));
         return new SkyVertex(position, -skyForward.x, -skyForward.y, -skyForward.z);
