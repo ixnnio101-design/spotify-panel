@@ -2,20 +2,16 @@ package me.spotifypanel;
 
 import me.spotifypanel.spotify.SpotifyClient;
 
-import net.fabricmc.fabric.api.client.rendering.v1.world.WorldRenderContext;
-import net.fabricmc.fabric.api.client.rendering.v1.world.WorldRenderEvents;
+import net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry;
+import net.fabricmc.fabric.api.client.rendering.v1.hud.VanillaHudElements;
 import net.minecraft.client.MinecraftClient;
-import net.minecraft.client.render.LightmapTextureManager;
-import net.minecraft.client.render.OverlayTexture;
-import net.minecraft.client.render.RenderLayers;
-import net.minecraft.client.render.VertexConsumer;
+import net.minecraft.client.gl.RenderPipelines;
+import net.minecraft.client.gui.DrawContext;
+import net.minecraft.client.render.RenderTickCounter;
 import net.minecraft.client.texture.NativeImage;
 import net.minecraft.client.texture.NativeImageBackedTexture;
-import net.minecraft.client.util.math.MatrixStack;
 import net.minecraft.util.Identifier;
-import net.minecraft.util.math.Vec3d;
 import net.minecraft.world.World;
-import org.joml.Matrix4f;
 import org.w3c.dom.Node;
 
 import javax.imageio.ImageIO;
@@ -46,11 +42,11 @@ public final class EasterEggRenderer {
 
     private static final long FADE_IN_MS = 180L;
     private static final long FADE_OUT_MS = 160L;
-    // Render on a sky dome: camera translation never changes this compass direction,
-    // so the player cannot physically approach or walk through the animation.
-    private static final double DISPLAY_DISTANCE = 512.0;
-    private static final double DISPLAY_WIDTH = 120.0;
-    private static final double DISPLAY_ELEVATION = Math.toRadians(22.0);
+    // The animation is projected as a distant sky object: walking never changes its
+    // direction, while camera rotation moves it naturally across the screen.
+    private static final double SKY_ELEVATION_DEGREES = 22.0;
+    private static final int DISPLAY_SIZE_MIN = 96;
+    private static final int DISPLAY_SIZE_MAX = 160;
 
     // Toy-Box - E.T. is approximately 140 BPM. Fifteen beats per GIF loop
     // keeps the original animation speed while locking each loop to the beat grid.
@@ -67,15 +63,19 @@ public final class EasterEggRenderer {
     private static int uploadedFrame = -1;
 
     private static long activeCueStart = -1L;
-    private static Vec3d anchorDirection;
-    private static Vec3d anchorRight;
-    private static Vec3d anchorNormal;
-    private static Identifier anchorDimension;
+    private static String capturedTrackUri = "";
+    private static boolean skyDirectionCaptured;
+    private static double anchorYaw;
+    private static double anchorPitch;
 
     private EasterEggRenderer() {}
 
     public static void register() {
-        WorldRenderEvents.BEFORE_TRANSLUCENT.register(EasterEggRenderer::draw);
+        HudElementRegistry.attachElementBefore(
+                VanillaHudElements.CHAT,
+                Identifier.of("spotify-panel", "e_t_sky_animation"),
+                EasterEggRenderer::drawHud
+        );
 
         // Decode the embedded GIF away from the render thread. GPU texture creation
         // and frame uploads still happen on the client render thread.
@@ -85,31 +85,38 @@ public final class EasterEggRenderer {
         preloader.start();
     }
 
-    private static void draw(WorldRenderContext context) {
+    private static void drawHud(DrawContext context, RenderTickCounter tickCounter) {
         MinecraftClient client = MinecraftClient.getInstance();
-        if (client.world == null || client.player == null || context.matrices() == null
-                || context.consumers() == null) {
-            if (client.world == null || client.player == null) {
-                clearWorldAnchor();
-            }
+        if (client.world == null || client.player == null) {
+            skyDirectionCaptured = false;
+            activeCueStart = -1L;
             return;
         }
 
         SpotifyClient spotify = SpotifyPanelMod.spotify;
         SpotifyClient.Snapshot snapshot = spotify == null ? null : spotify.snapshot();
-        boolean targetTrack = isTargetTrackPlaying(snapshot);
+        String trackUri = snapshot == null || snapshot.track() == null
+                ? "" : snapshot.track().uri();
+        if (trackUri != null && !trackUri.isBlank() && !trackUri.equals(capturedTrackUri)) {
+            capturedTrackUri = trackUri;
+            skyDirectionCaptured = false;
+            activeCueStart = -1L;
+        }
+
         long progressMs = snapshot == null ? 0L : Math.max(0L, snapshot.currentProgress());
-        long[] cue = targetTrack ? findCueWindow(progressMs) : null;
-        boolean active = isNight(client) && cue != null;
-        if (!active) {
+        long[] cue = isTargetTrackPlaying(snapshot) ? findCueWindow(progressMs) : null;
+        if (!isNight(client) || cue == null) {
             activeCueStart = -1L;
             return;
         }
 
-        Identifier dimension = client.world.getRegistryKey().getValue();
-        if (anchorDirection == null || !dimension.equals(anchorDimension)) {
-            captureWorldAnchor(client, dimension);
+        if (!skyDirectionCaptured) {
+            // Save one celestial direction for the whole track. Walking cannot change it.
+            anchorYaw = client.gameRenderer.getCamera().getYaw();
+            anchorPitch = client.gameRenderer.getCamera().getPitch() - SKY_ELEVATION_DEGREES;
+            skyDirectionCaptured = true;
         }
+
         if (activeCueStart != cue[0]) {
             activeCueStart = cue[0];
             uploadedFrame = -1;
@@ -125,8 +132,7 @@ public final class EasterEggRenderer {
             return;
         }
 
-        // Choose frames by musical position rather than wall-clock frame rate.
-        // The GIF therefore returns to its first frame on the same beat every loop.
+        // Lock animation frames to the song beat grid (approximately 140 BPM).
         double beatPosition = progressMs * BEAT_BPM / 60_000.0;
         double loopPosition = (beatPosition % BEATS_PER_GIF_LOOP) / BEATS_PER_GIF_LOOP;
         int frameIndex = Math.min(framePixels.length - 1,
@@ -136,9 +142,7 @@ public final class EasterEggRenderer {
             uploadedFrame = frameIndex;
         }
 
-        int alpha = (int) Math.round(255.0 * alphaProgress);
-        Vec3d cameraPos = context.worldState().cameraRenderState.pos;
-        renderFlatPlane(context, cameraPos, alpha, progressMs);
+        drawSkyProjection(client, context, progressMs, (int) Math.round(255.0 * alphaProgress));
     }
 
     private static long[] findCueWindow(long progressMs) {
@@ -171,28 +175,57 @@ public final class EasterEggRenderer {
                 && artists.contains("toy-box");
     }
 
-    /** Capture one fixed compass direction on the sky dome, not a reachable world coordinate. */
-    private static void captureWorldAnchor(MinecraftClient client, Identifier dimension) {
-        double yaw = Math.toRadians(client.gameRenderer.getCamera().getYaw());
-        double sinYaw = Math.sin(yaw);
-        double cosYaw = Math.cos(yaw);
-
-        Vec3d horizontalForward = new Vec3d(-sinYaw, 0.0, cosYaw);
-        anchorRight = new Vec3d(-cosYaw, 0.0, -sinYaw);
-        Vec3d direction = horizontalForward.multiply(Math.cos(DISPLAY_ELEVATION))
-                .add(0.0, Math.sin(DISPLAY_ELEVATION), 0.0);
-        anchorDirection = direction.normalize();
-        anchorNormal = anchorDirection.multiply(-1.0);
-        anchorDimension = dimension;
+    private static double wrapDegrees(double value) {
+        value %= 360.0;
+        if (value >= 180.0) value -= 360.0;
+        if (value < -180.0) value += 360.0;
+        return value;
     }
 
-    private static void clearWorldAnchor() {
-        anchorDirection = null;
-        anchorRight = null;
-        anchorNormal = null;
-        anchorDimension = null;
-        activeCueStart = -1L;
-        uploadedFrame = -1;
+    /**
+     * Draw the GIF as a flat HUD quad at a saved celestial bearing.
+     * The point is angular, not a finite world coordinate, so walking toward it
+     * cannot make it larger or bring the player any closer.
+     */
+    private static void drawSkyProjection(MinecraftClient client, DrawContext context,
+                                          long progressMs, int alpha) {
+        double currentYaw = client.gameRenderer.getCamera().getYaw();
+        double currentPitch = client.gameRenderer.getCamera().getPitch();
+
+        double deltaYaw = Math.toRadians(wrapDegrees(anchorYaw - currentYaw));
+        double deltaPitch = Math.toRadians(anchorPitch - currentPitch);
+
+        // Hide it when the saved direction is behind the camera or far outside the view.
+        if (Math.abs(deltaYaw) > Math.toRadians(80.0)
+                || Math.abs(deltaPitch) > Math.toRadians(80.0)) {
+            return;
+        }
+
+        int screenWidth = context.getScaledWindowWidth();
+        int screenHeight = context.getScaledWindowHeight();
+        double verticalFov = Math.toRadians(client.options.getFov().getValue());
+        double focalLength = screenHeight / (2.0 * Math.tan(verticalFov * 0.5));
+
+        double centerX = screenWidth * 0.5 + Math.tan(deltaYaw) * focalLength;
+        double centerY = screenHeight * 0.5 + Math.tan(deltaPitch) * focalLength;
+
+        // A small vertical pulse on each beat makes the GIF visibly nod to the rhythm.
+        double beatPhase = (progressMs * BEAT_BPM / 60_000.0) % 1.0;
+        double beatPulse = Math.pow(Math.max(0.0, Math.cos(2.0 * Math.PI * beatPhase)), 6.0);
+        centerY -= 5.0 * beatPulse;
+
+        int size = Math.max(DISPLAY_SIZE_MIN,
+                Math.min(DISPLAY_SIZE_MAX, screenWidth / 8));
+        int x = (int) Math.round(centerX - size * 0.5);
+        int y = (int) Math.round(centerY - size * 0.5);
+
+        if (x + size < 0 || y + size < 0 || x > screenWidth || y > screenHeight) {
+            return;
+        }
+
+        int tint = (alpha << 24) | 0x00FFFFFF;
+        context.drawTexture(RenderPipelines.GUI_TEXTURED, TEXTURE_ID,
+                x, y, 0.0f, 0.0f, size, size, frameWidth, frameHeight, tint);
     }
 
     private static boolean ensureGifLoaded() {
@@ -369,55 +402,4 @@ public final class EasterEggRenderer {
         texture.upload();
     }
 
-    private static void renderFlatPlane(WorldRenderContext context, Vec3d cameraPos,
-                                         int alpha, long progressMs) {
-        if (anchorDirection == null || anchorRight == null || anchorNormal == null) {
-            return;
-        }
-
-        // One gentle downward nod per beat; the GIF's own frame sequence is beat-locked too.
-        double beatPhase = (progressMs * BEAT_BPM / 60_000.0) % 1.0;
-        double beatBob = -BEAT_BOB_HEIGHT
-                * (0.5 + 0.5 * Math.cos(2.0 * Math.PI * beatPhase));
-
-        // Build a point on the fixed sky direction around the current camera. Translate
-        // the world-render matrix by -cameraPos below, just like the other world-space
-        // renderers in this project. The resulting direction stays fixed as the player moves.
-        Vec3d center = cameraPos.add(anchorDirection.multiply(DISPLAY_DISTANCE))
-                .add(0.0, beatBob, 0.0);
-        Vec3d right = anchorRight.multiply(DISPLAY_WIDTH * 0.5);
-        double aspectRatio = frameWidth > 0 ? frameHeight / (double) frameWidth : 1.0;
-        Vec3d up = new Vec3d(0.0, DISPLAY_WIDTH * aspectRatio * 0.5, 0.0);
-
-        Vec3d topLeft = center.subtract(right).add(up);
-        Vec3d topRight = center.add(right).add(up);
-        Vec3d bottomRight = center.add(right).subtract(up);
-        Vec3d bottomLeft = center.subtract(right).subtract(up);
-
-        MatrixStack matrices = context.matrices();
-        matrices.push();
-        matrices.translate(-cameraPos.x, -cameraPos.y, -cameraPos.z);
-        Matrix4f matrix = matrices.peek().getPositionMatrix();
-        VertexConsumer vertices = context.consumers()
-                .getBuffer(RenderLayers.entityTranslucent(TEXTURE_ID));
-
-        // Reversed winding keeps the visible face toward the camera. V=0 is the
-        // top row of NativeImage, so the original GIF orientation is preserved.
-        vertex(vertices, matrix, topLeft, 0.0f, 0.0f, alpha);
-        vertex(vertices, matrix, bottomLeft, 0.0f, 1.0f, alpha);
-        vertex(vertices, matrix, bottomRight, 1.0f, 1.0f, alpha);
-        vertex(vertices, matrix, topRight, 1.0f, 0.0f, alpha);
-
-        matrices.pop();
-    }
-
-    private static void vertex(VertexConsumer vertices, Matrix4f matrix, Vec3d position,
-                               float u, float v, int alpha) {
-        vertices.vertex(matrix, (float) position.x, (float) position.y, (float) position.z)
-                .color(255, 255, 255, alpha)
-                .texture(u, v)
-                .overlay(OverlayTexture.DEFAULT_UV)
-                .light(LightmapTextureManager.MAX_LIGHT_COORDINATE)
-                .normal((float) anchorNormal.x, (float) anchorNormal.y, (float) anchorNormal.z);
-    }
 }
