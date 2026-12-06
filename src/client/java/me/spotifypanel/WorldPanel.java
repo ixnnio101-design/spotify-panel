@@ -432,12 +432,6 @@ public final class WorldPanel {
         }
         lastBodyYawUpdateNs = now;
 
-        // Let the panel respond subtly to head look without inheriting the full camera turn.
-        // Body yaw remains the primary orientation; only a small, clamped part of the
-        // head-to-body yaw difference is added.
-        double headYawError = ((player.getYaw() - targetBodyYaw + 540.0) % 360.0) - 180.0;
-        double headLookOffset = Math.max(-9.0, Math.min(9.0, headYawError * 0.22));
-
         // The panel position follows the body, not the camera or head.
         double followRad = Math.toRadians(smoothedBodyYaw);
         double followFx = -Math.sin(followRad), followFz = Math.cos(followRad);
@@ -445,7 +439,7 @@ public final class WorldPanel {
         double cz = body.z + followFz * AHEAD;
         double centerY = body.y + 1.28;
 
-        double panelYaw = smoothedBodyYaw + headLookOffset;
+        double panelYaw = smoothedBodyYaw;
         if (interactionMode) {
             // Capture the current follow position exactly once when the mode is enabled.
             if (lockCapturePending || !lockedPositionSet) {
@@ -479,8 +473,7 @@ public final class WorldPanel {
             double yawCloseFactor = Math.max(0.0, Math.min(1.0,
                     (2.0 - horizontalDistance) / 0.8));
             if (horizontalDistance > 1.0e-4 && yawCloseFactor > 0.0) {
-                double targetFacingYaw = Math.toDegrees(Math.atan2(toPlayerX, -toPlayerZ))
-                        + headLookOffset;
+                double targetFacingYaw = Math.toDegrees(Math.atan2(toPlayerX, -toPlayerZ));
 
                 // When the crosshair is near a side edge at close range, bias the
                 // facing direction slightly toward the camera-to-edge line. This
@@ -515,9 +508,9 @@ public final class WorldPanel {
             // conservative cap so the panel never folds sharply when very close.
             double closeFactor = Math.max(0.0, Math.min(1.0, (2.0 - horizontalDistance) / 0.8));
             double targetPitch = Math.atan2(cameraPos.y - lockedY, Math.max(0.25, horizontalDistance))
-                    * closeFactor;
-            targetPitch = Math.max(Math.toRadians(-24.0),
-                    Math.min(Math.toRadians(24.0), targetPitch));
+                    * closeFactor * 1.20;
+            targetPitch = Math.max(Math.toRadians(-28.0),
+                    Math.min(Math.toRadians(28.0), targetPitch));
             lockedPitch += (targetPitch - lockedPitch) * (1.0 - Math.exp(-facingDt * 12.0));
 
             lastLockedFacingNs = now;
