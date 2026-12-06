@@ -137,7 +137,8 @@ public final class EasterEggRenderer {
         }
 
         int alpha = (int) Math.round(255.0 * alphaProgress);
-        renderFlatPlane(context, alpha, progressMs);
+        Vec3d cameraPos = context.worldState().cameraRenderState.pos;
+        renderFlatPlane(context, cameraPos, alpha, progressMs);
     }
 
     private static long[] findCueWindow(long progressMs) {
@@ -178,11 +179,10 @@ public final class EasterEggRenderer {
 
         Vec3d horizontalForward = new Vec3d(-sinYaw, 0.0, cosYaw);
         anchorRight = new Vec3d(-cosYaw, 0.0, -sinYaw);
-        anchorNormal = horizontalForward.multiply(-1.0);
-
         Vec3d direction = horizontalForward.multiply(Math.cos(DISPLAY_ELEVATION))
                 .add(0.0, Math.sin(DISPLAY_ELEVATION), 0.0);
         anchorDirection = direction.normalize();
+        anchorNormal = anchorDirection.multiply(-1.0);
         anchorDimension = dimension;
     }
 
@@ -369,7 +369,8 @@ public final class EasterEggRenderer {
         texture.upload();
     }
 
-    private static void renderFlatPlane(WorldRenderContext context, int alpha, long progressMs) {
+    private static void renderFlatPlane(WorldRenderContext context, Vec3d cameraPos,
+                                         int alpha, long progressMs) {
         if (anchorDirection == null || anchorRight == null || anchorNormal == null) {
             return;
         }
@@ -379,9 +380,11 @@ public final class EasterEggRenderer {
         double beatBob = -BEAT_BOB_HEIGHT
                 * (0.5 + 0.5 * Math.cos(2.0 * Math.PI * beatPhase));
 
-        // World-render vertices are camera-relative. Rebuild the same sky direction around
-        // the current camera every frame, exactly as a distant celestial object behaves.
-        Vec3d center = anchorDirection.multiply(DISPLAY_DISTANCE).add(0.0, beatBob, 0.0);
+        // Build a point on the fixed sky direction around the current camera. Translate
+        // the world-render matrix by -cameraPos below, just like the other world-space
+        // renderers in this project. The resulting direction stays fixed as the player moves.
+        Vec3d center = cameraPos.add(anchorDirection.multiply(DISPLAY_DISTANCE))
+                .add(0.0, beatBob, 0.0);
         Vec3d right = anchorRight.multiply(DISPLAY_WIDTH * 0.5);
         double aspectRatio = frameWidth > 0 ? frameHeight / (double) frameWidth : 1.0;
         Vec3d up = new Vec3d(0.0, DISPLAY_WIDTH * aspectRatio * 0.5, 0.0);
@@ -393,16 +396,17 @@ public final class EasterEggRenderer {
 
         MatrixStack matrices = context.matrices();
         matrices.push();
+        matrices.translate(-cameraPos.x, -cameraPos.y, -cameraPos.z);
         Matrix4f matrix = matrices.peek().getPositionMatrix();
         VertexConsumer vertices = context.consumers()
                 .getBuffer(RenderLayers.entityTranslucent(TEXTURE_ID));
 
-        // NativeImage rows are uploaded top-to-bottom: use V=0 at the top
-        // and V=1 at the bottom to keep the GIF upright.
+        // Reversed winding keeps the visible face toward the camera. V=0 is the
+        // top row of NativeImage, so the original GIF orientation is preserved.
         vertex(vertices, matrix, topLeft, 0.0f, 0.0f, alpha);
-        vertex(vertices, matrix, topRight, 1.0f, 0.0f, alpha);
-        vertex(vertices, matrix, bottomRight, 1.0f, 1.0f, alpha);
         vertex(vertices, matrix, bottomLeft, 0.0f, 1.0f, alpha);
+        vertex(vertices, matrix, bottomRight, 1.0f, 1.0f, alpha);
+        vertex(vertices, matrix, topRight, 1.0f, 0.0f, alpha);
 
         matrices.pop();
     }
