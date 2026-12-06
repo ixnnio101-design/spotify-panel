@@ -52,7 +52,6 @@ public final class EasterEggRenderer {
     // keeps the original animation speed while locking each loop to the beat grid.
     private static final double BEAT_BPM = 140.0;
     private static final double BEATS_PER_GIF_LOOP = 15.0;
-    private static final double BEAT_BOB_HEIGHT = 0.45;
 
     // RGB565 is used to keep the decoded 197-frame animation's RAM footprint bounded.
     private static volatile short[][] framePixels;
