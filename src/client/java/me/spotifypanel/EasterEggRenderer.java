@@ -139,7 +139,7 @@ public final class EasterEggRenderer {
         renderFlatPlane(context, alpha, progressMs, client.gameRenderer.getCamera().getPos());
     }
 
-    private static long[] findCueWindow(long progressMs) {    private static long[] findCueWindow(long progressMs) {
+    private static long[] findCueWindow(long progressMs) {
         for (long[] cue : CUE_WINDOWS) {
             if (progressMs >= cue[0] && progressMs < cue[1] + FADE_OUT_MS) {
                 return cue;
@@ -195,7 +195,7 @@ public final class EasterEggRenderer {
         uploadedFrame = -1;
     }
 
-    private static boolean ensureGifLoaded() {    private static boolean ensureGifLoaded() {
+    private static boolean ensureGifLoaded() {
         if (framePixels != null) return true;
         if (loadAttempted) return false;
         loadAttempted = true;
