@@ -136,7 +136,7 @@ public final class EasterEggRenderer {
         }
 
         int alpha = (int) Math.round(255.0 * alphaProgress);
-        renderFlatPlane(context, alpha, progressMs, client.gameRenderer.getCamera().getPos());
+        renderFlatPlane(context, alpha, progressMs, client.gameRenderer.getCamera().getCameraPos());
     }
 
     private static long[] findCueWindow(long progressMs) {
@@ -181,7 +181,7 @@ public final class EasterEggRenderer {
 
         Vec3d direction = horizontalForward.multiply(Math.cos(DISPLAY_ELEVATION))
                 .add(0.0, Math.sin(DISPLAY_ELEVATION), 0.0);
-        anchorWorldPosition = client.gameRenderer.getCamera().getPos()
+        anchorWorldPosition = client.gameRenderer.getCamera().getCameraPos()
                 .add(direction.multiply(DISPLAY_DISTANCE));
         anchorDimension = dimension;
     }
