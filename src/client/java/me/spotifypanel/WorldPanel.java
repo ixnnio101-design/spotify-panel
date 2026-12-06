@@ -468,18 +468,16 @@ public final class WorldPanel {
             double horizontalDistance = Math.hypot(toPlayerX, toPlayerZ);
             double facingDt = Math.min(0.1, Math.max(0.0,
                     (now - lastLockedFacingNs) / 1_000_000_000.0));
-            // Panel yaw begins following the player inside 2 blocks and reaches
-            // full response at 1.2 blocks, matching the close-range pitch transition.
-            double yawCloseFactor = Math.max(0.0, Math.min(1.0,
-                    (2.0 - horizontalDistance) / 0.8));
+            // Locked horizontal rotation switches on at exactly 2 blocks.
+            // There is no second distance threshold or distance-based ramp.
+            double yawCloseFactor = horizontalDistance <= 2.0 ? 1.0 : 0.0;
             if (horizontalDistance > 1.0e-4 && yawCloseFactor > 0.0) {
                 double targetFacingYaw = Math.toDegrees(Math.atan2(toPlayerX, -toPlayerZ));
 
-                // When the crosshair is near a side edge at close range, bias the
-                // facing direction slightly toward the camera-to-edge line. This
-                // makes the outer controls easier to reach without visibly swiveling
-                // the whole panel away from the player.
-                if (Double.isFinite(crosshairAimU) && horizontalDistance < 1.5) {
+                // When the crosshair is on the panel, bias the facing direction
+                // toward the camera-to-aimed-point line. This response is available
+                // throughout the same 2-block locked-rotation range.
+                if (Double.isFinite(crosshairAimU) && horizontalDistance <= 2.0) {
                     double currentYawRad = Math.toRadians(lockedFacingYaw);
                     double edgeWx = -Math.cos(currentYawRad);
                     double edgeWz = -Math.sin(currentYawRad);
@@ -488,9 +486,8 @@ public final class WorldPanel {
                     double edgeToCameraZ = cameraPos.z - (lockedZ + edgeWz * aimedLocalX);
                     double edgeFacingYaw = Math.toDegrees(Math.atan2(edgeToCameraX, -edgeToCameraZ));
                     double edgeYawError = ((edgeFacingYaw - targetFacingYaw + 540.0) % 360.0) - 180.0;
-                    double edgeFactor = Math.max(0.0, Math.min(1.0, (1.5 - horizontalDistance) / 0.5));
                     targetFacingYaw += Math.max(-10.0, Math.min(10.0,
-                            edgeYawError * 0.30 * edgeFactor * yawCloseFactor));
+                            edgeYawError * 0.30 * yawCloseFactor));
                 }
 
                 if (!lockedFacingInitialized) {
@@ -503,10 +500,9 @@ public final class WorldPanel {
                 }
             }
 
-            // Start the vertical tilt at about two blocks and reach full strength
-            // by roughly 1.2 blocks. The angle follows the camera height, with a
-            // conservative cap so the panel never folds sharply when very close.
-            double closeFactor = Math.max(0.0, Math.min(1.0, (2.0 - horizontalDistance) / 0.8));
+            // Locked vertical tilt switches on at exactly 2 blocks.
+            // Below that distance it uses the normal camera-relative angle directly.
+            double closeFactor = horizontalDistance <= 2.0 ? 1.0 : 0.0;
             double targetPitch = Math.atan2(cameraPos.y - lockedY, Math.max(0.25, horizontalDistance))
                     * closeFactor * 1.20;
             targetPitch = Math.max(Math.toRadians(-28.0),
