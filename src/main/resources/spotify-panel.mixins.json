@@ -1,0 +1,11 @@
+{
+  "required": true,
+  "package": "me.spotifypanel.mixin",
+  "compatibilityLevel": "JAVA_21",
+  "client": [
+    "SkyRenderingMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

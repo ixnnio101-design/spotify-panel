@@ -1,21 +1,27 @@
 package me.spotifypanel;
 
+import com.mojang.blaze3d.buffers.GpuBuffer;
+import com.mojang.blaze3d.buffers.GpuBufferSlice;
+import com.mojang.blaze3d.systems.RenderPass;
+import com.mojang.blaze3d.systems.RenderSystem;
+import com.mojang.blaze3d.textures.GpuTextureView;
+import com.mojang.blaze3d.vertex.VertexFormat;
+import com.mojang.blaze3d.vertex.VertexFormats;
 import me.spotifypanel.spotify.SpotifyClient;
-
-import net.fabricmc.fabric.api.client.rendering.v1.world.WorldRenderContext;
-import net.fabricmc.fabric.api.client.rendering.v1.world.WorldRenderEvents;
 import net.minecraft.client.MinecraftClient;
-import net.minecraft.client.render.LightmapTextureManager;
-import net.minecraft.client.render.OverlayTexture;
-import net.minecraft.client.render.RenderLayers;
-import net.minecraft.client.render.VertexConsumer;
+import net.minecraft.client.gl.RenderPipelines;
+import net.minecraft.client.render.BuiltBuffer;
+import net.minecraft.client.render.BufferBuilder;
 import net.minecraft.client.texture.NativeImage;
 import net.minecraft.client.texture.NativeImageBackedTexture;
+import net.minecraft.client.util.BufferAllocator;
 import net.minecraft.client.util.math.MatrixStack;
 import net.minecraft.util.Identifier;
-import net.minecraft.util.math.Vec3d;
 import net.minecraft.world.World;
 import org.joml.Matrix4f;
+import org.joml.Matrix4fStack;
+import org.joml.Vector3f;
+import org.joml.Vector4f;
 import org.w3c.dom.Node;
 
 import javax.imageio.ImageIO;
@@ -28,15 +34,20 @@ import java.awt.image.BufferedImage;
 import java.io.InputStream;
 import java.util.Iterator;
 import java.util.Locale;
+import java.util.OptionalDouble;
+import java.util.OptionalInt;
 
-/** Night-only E.T. animation pinned to a fixed patch of the Overworld sky. */
+/**
+ * Replaces the vanilla moon in Minecraft's own sky-rendering pass with the
+ * animated E.T. image during the configured parts of the target Spotify track.
+ */
 public final class EasterEggRenderer {
     private static final Identifier TEXTURE_ID =
-            Identifier.of("spotify-panel", "dynamic/e_t_alien_easter_egg");
+            Identifier.of("spotify-panel", "dynamic/e_t_alien_easter_egg_moon");
     private static final String GIF_RESOURCE =
             "/assets/spotify-panel/easteregg/et_alien_easter_egg.gif";
 
-    // [start inclusive, lyric end]. The small fade-out tail is handled separately.
+    // [start inclusive, lyric end]. The fade-out tail is handled separately.
     private static final long[][] CUE_WINDOWS = {
             {26_420L, 40_990L},
             {70_970L, 85_300L},
@@ -47,99 +58,73 @@ public final class EasterEggRenderer {
     private static final long FADE_IN_MS = 180L;
     private static final long FADE_OUT_MS = 160L;
     private static final int TARGET_FPS = 30;
-    private static final double MAX_SKY_RADIUS = 384.0;
-    private static final double VIEW_DISTANCE_FACTOR = 0.60;
-    private static final double PATCH_SCALE = 0.65;
-    private static final double SKY_RAISE_FACTOR = 0.10;
-    private static final double PATCH_WIDTH = Math.toRadians(52.0);
-    private static final double PATCH_HEIGHT = Math.toRadians(40.0);
-    private static final int PATCH_COLUMNS = 18;
-    private static final int PATCH_ROWS = 14;
-    private static final double SKY_ELEVATION = Math.toRadians(22.0);
 
-    // RGB565 is used to keep the decoded 197-frame animation's RAM footprint bounded.
+    // Preserve the smaller image requested earlier while keeping it in the moon's
+    // native sky position. The local Z offset moves the image slightly upward
+    // within the moon's own plane without tilting that plane.
+    private static final float MOON_SIZE_FACTOR = 0.65F;
+    private static final float MOON_RAISE = 0.45F;
+    private static final float VANILLA_MOON_SCALE = 20.0F;
+    private static final float VANILLA_MOON_HEIGHT = 100.0F;
+
+    // RGB565 keeps the decoded 197-frame animation's memory footprint bounded.
     private static volatile short[][] framePixels;
     private static int frameWidth;
     private static int frameHeight;
     private static boolean loadAttempted;
-    private static NativeImageBackedTexture texture;
-    private static int uploadedFrame = -1;
 
-    private static long activeCueStart = -1L;
-    private static String capturedTrackUri = "";
-    private static boolean skyBasisCaptured;
-    private static Vec3d skyForward;
-    private static Vec3d skyRight;
-    private static Vec3d skyUp;
+    private static NativeImageBackedTexture texture;
+    private static GpuBuffer moonQuadBuffer;
+    private static int uploadedFrame = -1;
 
     private EasterEggRenderer() {}
 
     public static void register() {
-        WorldRenderEvents.BEFORE_TRANSLUCENT.register(EasterEggRenderer::draw);
-
-        // Decode the embedded GIF away from the render thread. GPU texture creation
-        // and frame uploads still happen on the client render thread.
+        // Decode the embedded GIF away from the render thread. GPU texture creation,
+        // frame uploads, and moon drawing happen on the client render thread.
         Thread preloader = new Thread(EasterEggRenderer::ensureGifLoaded,
                 "SpotifyPanel-EasterEgg-Preloader");
         preloader.setDaemon(true);
         preloader.start();
     }
 
-    private static void draw(WorldRenderContext context) {
+    /**
+     * Called from SkyRendering.renderMoon. Returning true cancels the vanilla moon
+     * only after the replacement texture and geometry are ready.
+     */
+    public static boolean renderMoon(MatrixStack matrices, float vanillaAlpha) {
         MinecraftClient client = MinecraftClient.getInstance();
-        if (client.world == null || client.player == null || context.matrices() == null
-                || context.consumers() == null) {
-            return;
+        if (client.world == null || client.player == null || matrices == null
+                || !isNight(client)) {
+            return false;
         }
 
         SpotifyClient spotify = SpotifyPanelMod.spotify;
         SpotifyClient.Snapshot snapshot = spotify == null ? null : spotify.snapshot();
-        String trackUri = snapshot == null || snapshot.track() == null
-                ? "" : snapshot.track().uri();
-        if (trackUri != null && !trackUri.isBlank() && !trackUri.equals(capturedTrackUri)) {
-            capturedTrackUri = trackUri;
-            skyBasisCaptured = false;
+        if (!isTargetTrackPlaying(snapshot)) {
+            return false;
         }
 
-        boolean targetTrack = isTargetTrackPlaying(snapshot);
-        long progressMs = snapshot == null ? 0L : snapshot.currentProgress();
-        long[] cue = targetTrack ? findCueWindow(progressMs) : null;
-        boolean active = isNight(client) && cue != null;
-        if (!active) {
-            activeCueStart = -1L;
-            return;
+        long progressMs = snapshot.currentProgress();
+        long[] cue = findCueWindow(progressMs);
+        if (cue == null || framePixels == null) {
+            return false;
         }
 
-        long cueStart = cue[0];
-        long cueEnd = cue[1];
-        if (!skyBasisCaptured) {
-            captureSkyBasis(client);
-            skyBasisCaptured = true;
-        }
-        if (activeCueStart != cueStart) {
-            activeCueStart = cueStart;
-            uploadedFrame = -1;
+        double fade = getCueAlpha(progressMs, cue[0], cue[1]);
+        if (fade <= 0.0 || !ensureTexture(client) || !ensureMoonQuad()) {
+            return false;
         }
 
-        double alphaProgress = Math.min(1.0,
-                Math.max(0.0, (progressMs - cueStart) / (double) FADE_IN_MS));
-        if (progressMs > cueEnd) {
-            alphaProgress = Math.max(0.0,
-                    Math.min(1.0, 1.0 - (progressMs - cueEnd) / (double) FADE_OUT_MS));
-        }
-        if (alphaProgress <= 0.0 || framePixels == null || !ensureTexture(client)) {
-            return;
-        }
-
-        long elapsedMs = Math.max(0L, progressMs - cueStart);
+        long elapsedMs = Math.max(0L, progressMs - cue[0]);
         int frameIndex = (int) ((elapsedMs * TARGET_FPS / 1_000L) % framePixels.length);
         if (frameIndex != uploadedFrame) {
             uploadFrame(frameIndex);
             uploadedFrame = frameIndex;
         }
 
-        int alpha = (int) Math.round(255.0 * alphaProgress);
-        renderSkyPatch(context, alpha, getSkyRadius(client));
+        drawInVanillaMoonSlot(client, matrices, (float) (vanillaAlpha * fade));
+        return true;
     }
 
     private static long[] findCueWindow(long progressMs) {
@@ -151,14 +136,13 @@ public final class EasterEggRenderer {
         return null;
     }
 
-    /**
-     * Keep the image inside the client's effective render distance so fog does not
-     * hide it when the player lowers the render-distance setting.
-     */
-    private static double getSkyRadius(MinecraftClient client) {
-        double renderDistanceBlocks = client.options.getClampedViewDistance() * 16.0;
-        return Math.max(12.0,
-                Math.min(MAX_SKY_RADIUS, renderDistanceBlocks * VIEW_DISTANCE_FACTOR));
+    private static double getCueAlpha(long progressMs, long cueStart, long cueEnd) {
+        if (progressMs <= cueEnd) {
+            return Math.min(1.0,
+                    Math.max(0.0, (progressMs - cueStart) / (double) FADE_IN_MS));
+        }
+        return Math.max(0.0,
+                Math.min(1.0, 1.0 - (progressMs - cueEnd) / (double) FADE_OUT_MS));
     }
 
     private static boolean isNight(MinecraftClient client) {
@@ -182,17 +166,102 @@ public final class EasterEggRenderer {
                 && artists.contains("toy-box");
     }
 
-    /** Capture the compass direction once for this track; the patch no longer follows the camera. */
-    private static void captureSkyBasis(MinecraftClient client) {
-        double yaw = Math.toRadians(client.gameRenderer.getCamera().getYaw());
-        double sinYaw = Math.sin(yaw);
-        double cosYaw = Math.cos(yaw);
-        double sinElevation = Math.sin(SKY_ELEVATION);
-        double cosElevation = Math.cos(SKY_ELEVATION);
+    private static boolean ensureTexture(MinecraftClient client) {
+        if (texture != null) {
+            NativeImage currentImage = texture.getImage();
+            if (currentImage != null) {
+                return true;
+            }
+            texture = null;
+        }
 
-        skyForward = new Vec3d(-sinYaw * cosElevation, sinElevation, cosYaw * cosElevation);
-        skyRight = new Vec3d(-cosYaw, 0.0, -sinYaw);
-        skyUp = new Vec3d(sinYaw * sinElevation, cosElevation, -cosYaw * sinElevation);
+        if (framePixels == null || framePixels.length == 0) {
+            return false;
+        }
+
+        texture = new NativeImageBackedTexture("Spotify Panel animated moon",
+                frameWidth, frameHeight, false);
+        client.getTextureManager().registerTexture(TEXTURE_ID, texture);
+        uploadedFrame = -1;
+        return texture.getImage() != null;
+    }
+
+    private static boolean ensureMoonQuad() {
+        if (moonQuadBuffer != null) {
+            return true;
+        }
+
+        VertexFormat vertexFormat = VertexFormats.POSITION_TEXTURE;
+        try (BufferAllocator allocator =
+                     BufferAllocator.fixedSized(4 * vertexFormat.getVertexSize())) {
+            BufferBuilder builder =
+                    new BufferBuilder(allocator, VertexFormat.DrawMode.QUADS, vertexFormat);
+
+            // Same square orientation as the vanilla moon quad, but with full 0..1 UVs.
+            builder.vertex(-1.0F, 0.0F, -1.0F).texture(0.0F, 0.0F);
+            builder.vertex(1.0F, 0.0F, -1.0F).texture(1.0F, 0.0F);
+            builder.vertex(1.0F, 0.0F, 1.0F).texture(1.0F, 1.0F);
+            builder.vertex(-1.0F, 0.0F, 1.0F).texture(0.0F, 1.0F);
+
+            try (BuiltBuffer builtBuffer = builder.end()) {
+                moonQuadBuffer = RenderSystem.getDevice().createBuffer(
+                        () -> "Spotify Panel E.T. moon quad",
+                        32,
+                        builtBuffer.getBuffer());
+            }
+        }
+        return moonQuadBuffer != null;
+    }
+
+    private static void drawInVanillaMoonSlot(MinecraftClient client,
+                                               MatrixStack matrices,
+                                               float alpha) {
+        Matrix4fStack modelView = RenderSystem.getModelViewStack();
+        modelView.pushMatrix();
+        try {
+            modelView.mul(matrices.peek().getPositionMatrix());
+            modelView.translate(0.0F, VANILLA_MOON_HEIGHT, 0.0F);
+            modelView.translate(0.0F, 0.0F, -MOON_RAISE);
+            float scale = VANILLA_MOON_SCALE * MOON_SIZE_FACTOR;
+            modelView.scale(scale, 1.0F, scale);
+
+            GpuBufferSlice transforms = RenderSystem.getDynamicUniforms().write(
+                    modelView,
+                    new Vector4f(1.0F, 1.0F, 1.0F, alpha),
+                    new Vector3f(),
+                    new Matrix4f());
+
+            GpuTextureView colorAttachment =
+                    client.getFramebuffer().getColorAttachmentView();
+            GpuTextureView depthAttachment =
+                    client.getFramebuffer().getDepthAttachmentView();
+
+            RenderSystem.ShapeIndexBuffer indexBufferBuilder =
+                    RenderSystem.getSequentialBuffer(VertexFormat.DrawMode.QUADS);
+            GpuBuffer indexBuffer = indexBufferBuilder.getIndexBuffer(6);
+
+            try (RenderPass renderPass = RenderSystem.getDevice()
+                    .createCommandEncoder()
+                    .createRenderPass(
+                            () -> "Spotify Panel E.T. sky moon",
+                            colorAttachment,
+                            OptionalInt.empty(),
+                            depthAttachment,
+                            OptionalDouble.empty())) {
+                renderPass.setPipeline(RenderPipelines.POSITION_TEX_COLOR_CELESTIAL);
+                RenderSystem.bindDefaultUniforms(renderPass);
+                renderPass.setUniform("DynamicTransforms", transforms);
+                renderPass.bindTexture(
+                        "Sampler0",
+                        texture.getGlTextureView(),
+                        texture.getSampler());
+                renderPass.setVertexBuffer(0, moonQuadBuffer);
+                renderPass.setIndexBuffer(indexBuffer, indexBufferBuilder.getIndexType());
+                renderPass.drawIndexed(0, 0, 6, 1);
+            }
+        } finally {
+            modelView.popMatrix();
+        }
     }
 
     private static boolean ensureGifLoaded() {
@@ -220,7 +289,8 @@ public final class EasterEggRenderer {
                     frameHeight = reader.getHeight(0);
                     int frameCount = Math.max(0, Math.min(240, reader.getNumImages(true)));
                     if (frameCount < 2 || frameWidth < 720 || frameHeight < 720) {
-                        throw new IllegalStateException("Embedded animation must be at least 720x720 and animated");
+                        throw new IllegalStateException(
+                                "Embedded animation must be at least 720x720 and animated");
                     }
 
                     BufferedImage canvas = new BufferedImage(frameWidth, frameHeight,
@@ -277,7 +347,8 @@ public final class EasterEggRenderer {
                                 int red = (argb >>> 19) & 0x1F;
                                 int green = (argb >>> 10) & 0x3F;
                                 int blue = (argb >>> 3) & 0x1F;
-                                pixels[pixelIndex++] = (short) ((red << 11) | (green << 5) | blue);
+                                pixels[pixelIndex++] =
+                                        (short) ((red << 11) | (green << 5) | blue);
                             }
                         }
 
@@ -332,18 +403,6 @@ public final class EasterEggRenderer {
         return copy;
     }
 
-    private static boolean ensureTexture(MinecraftClient client) {
-        if (texture != null) return true;
-        if (framePixels == null || framePixels.length == 0) return false;
-
-        texture = new NativeImageBackedTexture("Spotify Panel E.T. sky texture",
-                frameWidth, frameHeight, false);
-        client.getTextureManager().registerTexture(TEXTURE_ID, texture);
-        uploadFrame(0);
-        uploadedFrame = 0;
-        return true;
-    }
-
     private static void uploadFrame(int frameIndex) {
         if (texture == null || framePixels == null || frameIndex < 0
                 || frameIndex >= framePixels.length) {
@@ -354,72 +413,22 @@ public final class EasterEggRenderer {
 
         short[] pixels = framePixels[frameIndex];
         int index = 0;
+        // Flip the source image by 180 degrees without rotating the sky quad itself.
         for (int y = 0; y < frameHeight; y++) {
+            int sourceY = frameHeight - 1 - y;
             for (int x = 0; x < frameWidth; x++) {
-                int rgb565 = Short.toUnsignedInt(pixels[index++]);
+                int sourceX = frameWidth - 1 - x;
+                int rgb565 = Short.toUnsignedInt(pixels[sourceY * frameWidth + sourceX]);
                 int red5 = (rgb565 >>> 11) & 0x1F;
                 int green6 = (rgb565 >>> 5) & 0x3F;
                 int blue5 = rgb565 & 0x1F;
                 int red = (red5 * 255 + 15) / 31;
                 int green = (green6 * 255 + 31) / 63;
                 int blue = (blue5 * 255 + 15) / 31;
-                image.setColorArgb(x, y, 0xFF000000 | (red << 16) | (green << 8) | blue);
+                image.setColorArgb(x, y,
+                        0xFF000000 | (red << 16) | (green << 8) | blue);
             }
         }
         texture.upload();
     }
-
-    private static void renderSkyPatch(WorldRenderContext context, int alpha, double skyRadius) {
-        if (skyForward == null || skyRight == null || skyUp == null) return;
-
-        MatrixStack matrices = context.matrices();
-        matrices.push();
-        Matrix4f matrix = matrices.peek().getPositionMatrix();
-        VertexConsumer vertices = context.consumers()
-                .getBuffer(RenderLayers.entityTranslucent(TEXTURE_ID));
-
-        for (int row = 0; row < PATCH_ROWS; row++) {
-            double v0 = row / (double) PATCH_ROWS;
-            double v1 = (row + 1) / (double) PATCH_ROWS;
-            for (int column = 0; column < PATCH_COLUMNS; column++) {
-                double u0 = column / (double) PATCH_COLUMNS;
-                double u1 = (column + 1) / (double) PATCH_COLUMNS;
-
-                vertex(vertices, matrix, skyPoint(u0, v0, skyRadius), (float) (1.0 - u0), (float) v0, alpha);
-                vertex(vertices, matrix, skyPoint(u1, v0, skyRadius), (float) (1.0 - u1), (float) v0, alpha);
-                vertex(vertices, matrix, skyPoint(u1, v1, skyRadius), (float) (1.0 - u1), (float) v1, alpha);
-                vertex(vertices, matrix, skyPoint(u0, v1, skyRadius), (float) (1.0 - u0), (float) v1, alpha);
-            }
-        }
-        matrices.pop();
-    }
-
-    /** Build a planar quad perpendicular to the captured sky direction. */
-    private static SkyVertex skyPoint(double u, double v, double skyRadius) {
-        double horizontal = (u - 0.5) * 2.0 * skyRadius
-                * Math.tan(PATCH_WIDTH * 0.5) * PATCH_SCALE;
-        double vertical = (0.5 - v) * 2.0 * skyRadius
-                * Math.tan(PATCH_HEIGHT * 0.5) * PATCH_SCALE;
-
-        // Translate the whole quad upward along its in-plane vertical axis.
-        // Its facing direction stays unchanged.
-        Vec3d position = skyForward.multiply(skyRadius)
-                .add(skyUp.multiply(skyRadius * SKY_RAISE_FACTOR))
-                .add(skyRight.multiply(horizontal))
-                .add(skyUp.multiply(vertical));
-        return new SkyVertex(position, -skyForward.x, -skyForward.y, -skyForward.z);
-    }
-
-    private static void vertex(VertexConsumer vertices, Matrix4f matrix, SkyVertex point,
-                               float u, float v, int alpha) {
-        Vec3d position = point.position();
-        vertices.vertex(matrix, (float) position.x, (float) position.y, (float) position.z)
-                .color(255, 255, 255, alpha)
-                .texture(u, v)
-                .overlay(OverlayTexture.DEFAULT_UV)
-                .light(LightmapTextureManager.MAX_LIGHT_COORDINATE)
-                .normal((float) point.nx(), (float) point.ny(), (float) point.nz());
-    }
-
-    private record SkyVertex(Vec3d position, double nx, double ny, double nz) {}
 }
