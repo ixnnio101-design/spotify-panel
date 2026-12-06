@@ -1,4 +1,4 @@
-package me.spotifypanel.spotify.spotify;
+package me.spotifypanel.spotify;
 
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry;

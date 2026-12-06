@@ -1,4 +1,4 @@
-package me.spotifypanel.spotify.spotify;
+package me.spotifypanel.spotify;
 
 import java.util.LinkedHashMap;
 import java.util.Map;

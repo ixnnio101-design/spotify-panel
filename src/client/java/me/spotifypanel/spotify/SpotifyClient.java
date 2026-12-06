@@ -1,4 +1,4 @@
-package me.spotifypanel.spotify.spotify;
+package me.spotifypanel.spotify;
 import java.util.List;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;

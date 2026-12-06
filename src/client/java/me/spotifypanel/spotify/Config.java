@@ -1,4 +1,4 @@
-package me.spotifypanel.spotify.spotify;
+package me.spotifypanel.spotify;
 
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
