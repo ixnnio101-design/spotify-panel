@@ -107,7 +107,7 @@ public final class EasterEggRenderer {
         }
 
         Identifier dimension = client.world.getRegistryKey().getValue();
-        if (anchorWorldPosition == null || !dimension.equals(anchorDimension)) {
+        if (anchorDirection == null || !dimension.equals(anchorDimension)) {
             captureWorldAnchor(client, dimension);
         }
         if (activeCueStart != cue[0]) {
