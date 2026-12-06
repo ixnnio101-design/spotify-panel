@@ -47,12 +47,13 @@ public final class EasterEggRenderer {
     private static final long FADE_IN_MS = 180L;
     private static final long FADE_OUT_MS = 160L;
     private static final int TARGET_FPS = 30;
-    private static final double SKY_RADIUS = 192.0;
+    private static final double SKY_RADIUS = 384.0;
+    private static final double PATCH_SCALE = 0.90;
     private static final double PATCH_WIDTH = Math.toRadians(52.0);
     private static final double PATCH_HEIGHT = Math.toRadians(40.0);
     private static final int PATCH_COLUMNS = 18;
     private static final int PATCH_ROWS = 14;
-    private static final double SKY_ELEVATION = Math.toRadians(22.0);
+    private static final double SKY_ELEVATION = Math.toRadians(30.0);
 
     // RGB565 is used to keep the decoded 197-frame animation's RAM footprint bounded.
     private static volatile short[][] framePixels;
@@ -381,18 +382,17 @@ public final class EasterEggRenderer {
         matrices.pop();
     }
 
+    /** Build a planar quad perpendicular to the captured sky direction. */
     private static SkyVertex skyPoint(double u, double v) {
-        double longitude = (u - 0.5) * PATCH_WIDTH;
-        double latitude = (0.5 - v) * PATCH_HEIGHT;
-        double forward = Math.cos(longitude) * Math.cos(latitude);
-        double right = Math.sin(longitude) * Math.cos(latitude);
-        double up = Math.sin(latitude);
+        double horizontal = (u - 0.5) * 2.0 * SKY_RADIUS
+                * Math.tan(PATCH_WIDTH * 0.5) * PATCH_SCALE;
+        double vertical = (0.5 - v) * 2.0 * SKY_RADIUS
+                * Math.tan(PATCH_HEIGHT * 0.5) * PATCH_SCALE;
 
-        double x = skyForward.x * forward + skyRight.x * right + skyUp.x * up;
-        double y = skyForward.y * forward + skyRight.y * right + skyUp.y * up;
-        double z = skyForward.z * forward + skyRight.z * right + skyUp.z * up;
-        Vec3d position = new Vec3d(x * SKY_RADIUS, y * SKY_RADIUS, z * SKY_RADIUS);
-        return new SkyVertex(position, -x, -y, -z);
+        Vec3d position = skyForward.multiply(SKY_RADIUS)
+                .add(skyRight.multiply(horizontal))
+                .add(skyUp.multiply(vertical));
+        return new SkyVertex(position, -skyForward.x, -skyForward.y, -skyForward.z);
     }
 
     private static void vertex(VertexConsumer vertices, Matrix4f matrix, SkyVertex point,
