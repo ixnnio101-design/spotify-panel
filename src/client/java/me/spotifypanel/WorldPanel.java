@@ -468,11 +468,9 @@ public final class WorldPanel {
             double horizontalDistance = Math.hypot(toPlayerX, toPlayerZ);
             double facingDt = Math.min(0.1, Math.max(0.0,
                     (now - lastLockedFacingNs) / 1_000_000_000.0));
-            // Keep facing the player at every distance. Beyond 2 blocks the panel
-            // still follows, but more slowly; inside 2 blocks the response ramps up.
-            double yawCloseFactor = Math.max(0.0, Math.min(1.0,
-                    (2.0 - horizontalDistance) / 2.0));
-            double yawFollowFactor = 0.20 + 0.80 * yawCloseFactor;
+            // Keep the normal facing response unchanged at every distance.
+            // The 2-block threshold controls edge response and pitch, not follow speed.
+            double yawFollowFactor = 1.0;
             boolean edgeAimActive = Double.isFinite(crosshairAimU) && horizontalDistance <= 2.0;
             double edgeDistanceFactor = Math.max(0.0, Math.min(1.0,
                     (2.0 - horizontalDistance) / 1.5));
