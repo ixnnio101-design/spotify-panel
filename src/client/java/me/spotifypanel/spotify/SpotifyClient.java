@@ -150,7 +150,7 @@ public final class SpotifyClient {
  public List<String> drainCompletedCoverUrls(){return artworkManager.drainCompletedCoverUrls();}public int coverAccentColor(String url){return artworkManager.coverAccentColor(url);}
  public void togglePlay(Consumer<String> err){playbackController.togglePlay(err);}public void play(Consumer<String> err){playbackController.play(err);}
  public void pause(Consumer<String> err){playbackController.pause(err);}public void next(Consumer<String> err){playbackController.next(err);}
- public void previous(Consumer<String> err){playbackController.previous(err);}public void volume(int value,Consumer<String> err){playbackController.volume(value,err);}
+ public void previous(Consumer<String> err){playbackController.previous(err);}public void volume(int value,Consumer<String> err){playbackController.volume(value,err);}public void volume(int value,boolean flushNow,Consumer<String> err){playbackController.volume(value,flushNow,err);}
  public void seek(long value,Consumer<String> err){playbackController.seek(value,err);}public void shuffle(boolean on,Consumer<String> err){playbackController.shuffle(on,err);}
  public void repeat(String mode,Consumer<String> err){playbackController.repeat(mode,err);}
  public void playContext(String contextUri,String trackUri,Consumer<String> err){playbackController.playContext(contextUri,trackUri,err);}
