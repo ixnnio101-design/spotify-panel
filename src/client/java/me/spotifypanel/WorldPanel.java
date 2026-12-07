@@ -213,6 +213,18 @@ public final class WorldPanel {
     private static double lockedPitch;
     private static boolean lockedFacingInitialized;
     private static long lastLockedFacingNs;
+
+    // Animate only mode switches. The normal follow behavior remains unchanged once
+    // the transition finishes; rapid toggles restart from the currently rendered pose.
+    private static final long PANEL_TRANSITION_DURATION_NS = 420_000_000L;
+    private static boolean renderedTransformInitialized;
+    private static boolean panelTransformTransitionActive;
+    private static long panelTransformTransitionStartNs;
+    private static double lastRenderedPanelX, lastRenderedPanelY, lastRenderedPanelZ;
+    private static double lastRenderedPanelYaw, lastRenderedPanelPitch;
+    private static double panelTransitionFromX, panelTransitionFromY, panelTransitionFromZ;
+    private static double panelTransitionFromYaw, panelTransitionFromPitch;
+
     // The panel basis is updated with the close-range pitch and shared by rendering and hit-testing.
     private static double panelUpX, panelUpY = 1.0, panelUpZ;
     private static double panelNormalY;
@@ -296,6 +308,7 @@ public final class WorldPanel {
 
     public static void toggleInteractionMode() {
         if (SpotifyPanelMod.config == null || !SpotifyPanelMod.config.visible) return;
+        beginPanelTransformTransition();
         interactionMode = !interactionMode;
         if (interactionMode) {
             lockCapturePending = true;
@@ -325,6 +338,17 @@ public final class WorldPanel {
             wasLeftDown = false;
             SpotifyPanelMod.say("Режим управления панелью выключен");
         }
+    }
+
+    private static void beginPanelTransformTransition() {
+        if (!renderedTransformInitialized) return;
+        panelTransitionFromX = lastRenderedPanelX;
+        panelTransitionFromY = lastRenderedPanelY;
+        panelTransitionFromZ = lastRenderedPanelZ;
+        panelTransitionFromYaw = lastRenderedPanelYaw;
+        panelTransitionFromPitch = lastRenderedPanelPitch;
+        panelTransformTransitionStartNs = System.nanoTime();
+        panelTransformTransitionActive = true;
     }
 
     public static boolean isInteractionMode() {
@@ -392,6 +416,8 @@ public final class WorldPanel {
         MinecraftClient mc = MinecraftClient.getInstance();
         if (!SpotifyPanelMod.config.visible || mc.player == null || mc.world == null) {
             panelWasVisible = false;
+            renderedTransformInitialized = false;
+            panelTransformTransitionActive = false;
             crosshairOnPanel = false;
             if (SpotifyPanelMod.spotify != null) SpotifyPanelMod.spotify.setVisibleSelection(null);
             wasLeftDown = false;
@@ -525,13 +551,46 @@ public final class WorldPanel {
             cz = lockedZ;
         }
 
+        double panelPitch = interactionMode ? lockedPitch : 0.0;
+        if (!renderedTransformInitialized) {
+            lastRenderedPanelX = cx;
+            lastRenderedPanelY = centerY;
+            lastRenderedPanelZ = cz;
+            lastRenderedPanelYaw = panelYaw;
+            lastRenderedPanelPitch = panelPitch;
+            renderedTransformInitialized = true;
+        }
+
+        if (panelTransformTransitionActive) {
+            double progress = Math.max(0.0, Math.min(1.0,
+                    (double) (now - panelTransformTransitionStartNs) / PANEL_TRANSITION_DURATION_NS));
+            // Smoothstep starts and finishes at zero velocity, avoiding a visible snap.
+            double eased = progress * progress * (3.0 - 2.0 * progress);
+            cx = panelTransitionFromX + (cx - panelTransitionFromX) * eased;
+            centerY = panelTransitionFromY + (centerY - panelTransitionFromY) * eased
+                    + Math.sin(Math.PI * eased) * 0.10;
+            cz = panelTransitionFromZ + (cz - panelTransitionFromZ) * eased;
+
+            double yawDelta = ((panelYaw - panelTransitionFromYaw + 540.0) % 360.0) - 180.0;
+            panelYaw = panelTransitionFromYaw + yawDelta * eased;
+            panelPitch = panelTransitionFromPitch + (panelPitch - panelTransitionFromPitch) * eased;
+
+            if (progress >= 1.0) panelTransformTransitionActive = false;
+        }
+
+        lastRenderedPanelX = cx;
+        lastRenderedPanelY = centerY;
+        lastRenderedPanelZ = cz;
+        lastRenderedPanelYaw = panelYaw;
+        lastRenderedPanelPitch = panelPitch;
+
         double bodyRad = Math.toRadians(panelYaw);
         double fx = -Math.sin(bodyRad), fz = Math.cos(bodyRad);
         double rx = -Math.cos(bodyRad), rz = -Math.sin(bodyRad);
         double wx = rx;
         double wz = rz;
-        double pitchCos = Math.cos(interactionMode ? lockedPitch : 0.0);
-        double pitchSin = Math.sin(interactionMode ? lockedPitch : 0.0);
+        double pitchCos = Math.cos(panelPitch);
+        double pitchSin = Math.sin(panelPitch);
         double nx = -fx * pitchCos;
         double nz = -fz * pitchCos;
         panelNormalY = pitchSin;
