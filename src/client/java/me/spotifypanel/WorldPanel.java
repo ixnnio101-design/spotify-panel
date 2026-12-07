@@ -2545,7 +2545,7 @@ public final class WorldPanel {
         int volumeX0 = volumeSliderX0(), volumeX1 = volumeSliderX1(), volumeY = volumeSliderY();
 
         // Update the visual thumb on each frame. Seeking is committed only on release;
-        // volume is smoothed/coalesced by SpotifyClient while the pointer moves.
+        // volume is shown immediately and its HTTP updates are coalesced by PlaybackController.
         if (dragMode != DRAG_NONE) {
             if (down || released) updateDrag(client, tx, dragMode == DRAG_SEEK, released);
             if (released) {
@@ -2701,8 +2701,9 @@ public final class WorldPanel {
             int x0 = volumeSliderX0(), x1 = volumeSliderX1();
             double fraction = Math.max(0.0, Math.min(1.0, (textureX - x0) / (double) (x1 - x0)));
             int target = (int) Math.round(fraction * 100.0);
-            if (target != lastDragVolume) {
+            if (target != lastDragVolume || finalUpdate) {
                 // Snapshot changes immediately; backend HTTP calls keep only the newest value.
+                // Always signal release, even when the last pointer value did not change.
                 client.volume(target, finalUpdate, SpotifyPanelMod::say);
                 lastDragVolume = target;
             }
