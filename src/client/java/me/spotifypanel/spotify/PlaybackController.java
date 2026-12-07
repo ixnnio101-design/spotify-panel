@@ -17,7 +17,6 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.util.function.UnaryOperator;
@@ -41,10 +40,15 @@ public final class PlaybackController {
     private final AtomicLong playbackIntentSequence = new AtomicLong();
     private final Object playbackScheduleLock = new Object();
     private ScheduledFuture<?> pendingPlaybackCommand;
-    private final AtomicInteger pendingVolume = new AtomicInteger(-1);
-    private final AtomicBoolean volumeFlushScheduled = new AtomicBoolean();
+    // Volume input is coalesced under one lock: while a request is in flight,
+    // only the latest slider value is retained for the next request.
+    private final Object volumeLock = new Object();
+    private int pendingVolume = -1;
+    private Consumer<String> pendingVolumeError;
+    private ScheduledFuture<?> pendingVolumeFlush;
+    private boolean volumeRequestInFlight;
     private volatile long lastVolumeRequestAtMs;
-    private static final long MIN_VOLUME_REQUEST_INTERVAL_MS = 120;
+    private static final long MIN_VOLUME_REQUEST_INTERVAL_MS = 200;
     /** До этого момента ответы опроса игнорируются: на экране то, что игрок только что нажал (без «отскока»). */
     private volatile long ignorePollUntil = 0;
     private volatile long lastLocalAt = 0;
@@ -821,33 +825,79 @@ public final class PlaybackController {
         }
     }
 
-    /** Update the slider immediately and send only the latest requested volume to Spotify. */
+    /** Update the local slider immediately; optionally mark the last value on release. */
     public void volume(int percent, Consumer<String> err) {
+        volume(percent, false, err);
+    }
+
+    public void volume(int percent, boolean flushNow, Consumer<String> err) {
         int v = Math.max(0, Math.min(100, percent));
-        local(s -> s.withVolume(v), 650);
-        pendingVolume.set(v);
-        scheduleVolumeFlush(err);
-    }
-
-    private void scheduleVolumeFlush(Consumer<String> err) {
-        if (!volumeFlushScheduled.compareAndSet(false, true)) return;
-        long elapsed = System.currentTimeMillis() - lastVolumeRequestAtMs;
-        long delay = Math.max(0, MIN_VOLUME_REQUEST_INTERVAL_MS - elapsed);
-        exec.schedule(() -> ctl.submit(() -> flushPendingVolume(err)), delay, TimeUnit.MILLISECONDS);
-    }
-
-    private void flushPendingVolume(Consumer<String> err) {
-        try {
-            int requested = pendingVolume.getAndSet(-1);
-            if (requested >= 0) {
-                lastVolumeRequestAtMs = System.currentTimeMillis();
-                // Direct target volume: no artificial multi-request fade/ramp.
-                doControl("PUT", "/me/player/volume?volume_percent=" + requested, null, err);
-            }
-        } finally {
-            volumeFlushScheduled.set(false);
-            if (pendingVolume.get() >= 0) scheduleVolumeFlush(err);
+        local(s -> s.withVolume(v), 1_500);
+        synchronized (volumeLock) {
+            pendingVolume = v;
+            pendingVolumeError = err;
+            scheduleVolumeFlushLocked(flushNow);
         }
+    }
+
+    /**
+     * Keep at most one scheduled/in-flight volume request. Frequent pointer events
+     * replace the pending target instead of building a queue of obsolete HTTP calls.
+     * On mouse release, move the pending request forward to the earliest rate-safe time.
+     */
+    private void scheduleVolumeFlushLocked(boolean flushNow) {
+        if (volumeRequestInFlight || pendingVolume < 0) return;
+
+        long elapsed = System.currentTimeMillis() - lastVolumeRequestAtMs;
+        long delay = Math.max(0L, MIN_VOLUME_REQUEST_INTERVAL_MS - elapsed);
+        if (pendingVolumeFlush != null) {
+            if (!flushNow) return;
+            if (!pendingVolumeFlush.cancel(false)) return;
+            pendingVolumeFlush = null;
+        }
+        pendingVolumeFlush = exec.schedule(this::submitPendingVolume, delay, TimeUnit.MILLISECONDS);
+    }
+
+    private void submitPendingVolume() {
+        final int requested;
+        final Consumer<String> err;
+        synchronized (volumeLock) {
+            pendingVolumeFlush = null;
+            if (volumeRequestInFlight || pendingVolume < 0) return;
+
+            long elapsed = System.currentTimeMillis() - lastVolumeRequestAtMs;
+            long delay = Math.max(0L, MIN_VOLUME_REQUEST_INTERVAL_MS - elapsed);
+            if (delay > 0L) {
+                pendingVolumeFlush = exec.schedule(this::submitPendingVolume, delay, TimeUnit.MILLISECONDS);
+                return;
+            }
+
+            requested = pendingVolume;
+            err = pendingVolumeError;
+            pendingVolume = -1;
+            pendingVolumeError = null;
+            volumeRequestInFlight = true;
+            lastVolumeRequestAtMs = System.currentTimeMillis();
+        }
+
+        ctl.execute(() -> {
+            try {
+                long cooldown = spotifyApi.cooldownRemainingMs(System.currentTimeMillis());
+                if (cooldown > 0L) {
+                    LOG.debug("Skipping volume update while Spotify API is rate-limited for {} ms", cooldown);
+                    if (err != null) err.accept(spotifyApi.cooldownMessage(System.currentTimeMillis()));
+                    return;
+                }
+                // Send the newest target directly; do not generate a fade/ramp of requests.
+                doControl("PUT", "/me/player/volume?volume_percent=" + requested, null,
+                        err == null ? ignored -> {} : err);
+            } finally {
+                synchronized (volumeLock) {
+                    volumeRequestInFlight = false;
+                    if (pendingVolume >= 0) scheduleVolumeFlushLocked(false);
+                }
+            }
+        });
     }
 
     public void seek(long ms, Consumer<String> err) {
@@ -1029,22 +1079,28 @@ public final class PlaybackController {
                 revert();
                 return false;
             } else {
-                if (guarded) {
-                    exec.schedule(() -> {
-                        if (isPlaybackIntentCurrent(guardedIntentId)) poll();
-                    }, 140, TimeUnit.MILLISECONDS);
-                    exec.schedule(() -> {
-                        if (isPlaybackIntentCurrent(guardedIntentId)) poll();
-                    }, 420, TimeUnit.MILLISECONDS);
-                    exec.schedule(() -> {
-                        if (isPlaybackIntentCurrent(guardedIntentId)) poll();
-                    }, 850, TimeUnit.MILLISECONDS);
-                } else {
-                    // Pull player state promptly after transport/playback commands.
-                    exec.schedule(this::poll, 140, TimeUnit.MILLISECONDS);
-                    exec.schedule(this::poll, 420, TimeUnit.MILLISECONDS);
-                    exec.schedule(this::poll, 850, TimeUnit.MILLISECONDS);
+                boolean volumeControl = "PUT".equalsIgnoreCase(method)
+                        && path.startsWith("/me/player/volume?");
+                if (!volumeControl) {
+                    if (guarded) {
+                        exec.schedule(() -> {
+                            if (isPlaybackIntentCurrent(guardedIntentId)) poll();
+                        }, 140, TimeUnit.MILLISECONDS);
+                        exec.schedule(() -> {
+                            if (isPlaybackIntentCurrent(guardedIntentId)) poll();
+                        }, 420, TimeUnit.MILLISECONDS);
+                        exec.schedule(() -> {
+                            if (isPlaybackIntentCurrent(guardedIntentId)) poll();
+                        }, 850, TimeUnit.MILLISECONDS);
+                    } else {
+                        // Pull player state promptly after transport/playback commands.
+                        exec.schedule(this::poll, 140, TimeUnit.MILLISECONDS);
+                        exec.schedule(this::poll, 420, TimeUnit.MILLISECONDS);
+                        exec.schedule(this::poll, 850, TimeUnit.MILLISECONDS);
+                    }
                 }
+                // Volume is already reflected optimistically in the local snapshot.
+                // The normal 2-second player poll will reconcile the confirmed value.
                 return true;
             }
         } catch (Exception e) {
