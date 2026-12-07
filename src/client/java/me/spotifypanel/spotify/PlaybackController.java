@@ -48,7 +48,7 @@ public final class PlaybackController {
     private ScheduledFuture<?> pendingVolumeFlush;
     private boolean volumeRequestInFlight;
     private volatile long lastVolumeRequestAtMs;
-    private static final long MIN_VOLUME_REQUEST_INTERVAL_MS = 50;
+    private static final long MIN_VOLUME_REQUEST_INTERVAL_MS = 30;
     /** До этого момента ответы опроса игнорируются: на экране то, что игрок только что нажал (без «отскока»). */
     private volatile long ignorePollUntil = 0;
     private volatile long lastLocalAt = 0;
