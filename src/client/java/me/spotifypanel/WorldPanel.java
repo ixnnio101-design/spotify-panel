@@ -468,18 +468,19 @@ public final class WorldPanel {
             double horizontalDistance = Math.hypot(toPlayerX, toPlayerZ);
             double facingDt = Math.min(0.1, Math.max(0.0,
                     (now - lastLockedFacingNs) / 1_000_000_000.0));
-            // Horizontal rotation starts at 2 blocks and smoothly gains strength
-            // as the player approaches. It reaches full strength at the panel.
+            // Keep facing the player at every distance. Beyond 2 blocks the panel
+            // still follows, but more slowly; inside 2 blocks the response ramps up.
             double yawCloseFactor = Math.max(0.0, Math.min(1.0,
                     (2.0 - horizontalDistance) / 2.0));
+            double yawFollowFactor = 0.20 + 0.80 * yawCloseFactor;
             boolean edgeAimActive = Double.isFinite(crosshairAimU) && horizontalDistance <= 2.0;
             double edgeDistanceFactor = Math.max(0.0, Math.min(1.0,
                     (2.0 - horizontalDistance) / 1.5));
-            // At 2 blocks the edge response starts at 45% / 15 degrees.
+            // At 2 blocks the edge response starts at 45% / 18 degrees.
             // It rises smoothly to 60% / 33 degrees by 0.5 blocks, then stays capped.
             double edgeReaction = 0.45 + 0.15 * edgeDistanceFactor;
             double edgeMaxAngle = 18.0 + 15.0 * edgeDistanceFactor;
-            if (horizontalDistance > 1.0e-4 && (yawCloseFactor > 0.0 || edgeAimActive)) {
+            if (horizontalDistance > 1.0e-4) {
                 double targetFacingYaw = Math.toDegrees(Math.atan2(toPlayerX, -toPlayerZ));
 
                 // When the crosshair is on the panel, bias the facing direction
@@ -503,7 +504,7 @@ public final class WorldPanel {
                     lockedFacingInitialized = true;
                 } else {
                     double facingError = ((targetFacingYaw - lockedFacingYaw + 540.0) % 360.0) - 180.0;
-                    double facingResponseFactor = Math.max(yawCloseFactor,
+                    double facingResponseFactor = Math.max(yawFollowFactor,
                             edgeAimActive ? 0.45 : 0.0);
                     double yawResponse = 1.0 - Math.exp(-facingDt * 16.0 * facingResponseFactor);
                     lockedFacingYaw += facingError * yawResponse;
