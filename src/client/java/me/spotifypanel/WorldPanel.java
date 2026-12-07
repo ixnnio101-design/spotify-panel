@@ -851,11 +851,9 @@ public final class WorldPanel {
         if (Math.abs(sideScroll - sideScrollVisual) < 0.002) sideScrollVisual = sideScroll;
         if (Math.abs(trackScroll - trackScrollVisual) < 0.002) trackScrollVisual = trackScroll;
 
-        // Smooth the visible volume and playhead independently from HTTP polling.
-        // The volume control therefore eases rather than jumping between stale snapshots.
-        double controlEase = 1.0 - Math.exp(-dt * 20.0);
-        displayedVolume += (snapshot.volume() - displayedVolume) * controlEase;
-        if (Math.abs(snapshot.volume() - displayedVolume) < 0.08) displayedVolume = snapshot.volume();
+        // Volume is updated optimistically on every pointer event. Do not apply a
+        // second easing filter here: it makes the slider visibly trail behind the cursor.
+        displayedVolume = snapshot.volume();
 
         String trackUri = snapshot.track() == null ? "" : snapshot.track().uri();
         String optimisticUri = SpotifyPanelMod.spotify.optimisticTrackUri();
@@ -1171,7 +1169,7 @@ public final class WorldPanel {
 
         int volumeNow = (int) Math.round(Math.max(0.0, Math.min(100.0, displayedVolume)));
         boolean volumeNeedsPaint = volumeNow != paintedVolume
-                && (dragMode != DRAG_VOLUME || now - lastVolumeRegionPaintNs >= 33_333_333L);
+                && (dragMode != DRAG_VOLUME || now - lastVolumeRegionPaintNs >= 16_666_667L);
         if (volumeNeedsPaint) {
             repaintRegion(overlayTexture, bottomVolumeRect(), g -> paintBottomVolumePartial(g, volumeNow));
             paintedVolume = volumeNow;
@@ -2549,7 +2547,7 @@ public final class WorldPanel {
         // Update the visual thumb on each frame. Seeking is committed only on release;
         // volume is smoothed/coalesced by SpotifyClient while the pointer moves.
         if (dragMode != DRAG_NONE) {
-            if (down || released) updateDrag(client, tx, dragMode == DRAG_SEEK);
+            if (down || released) updateDrag(client, tx, dragMode == DRAG_SEEK, released);
             if (released) {
                 finishSeekDrag(client);
                 dragMode = DRAG_NONE;
@@ -2572,7 +2570,7 @@ public final class WorldPanel {
             if (track != null && track.durationMs() > 0) {
                 dragMode = DRAG_SEEK;
                 lastDragSeekMs = -1;
-                updateDrag(client, tx, true);
+                updateDrag(client, tx, true, false);
                 wasLeftDown = down;
                 return;
             }
@@ -2584,7 +2582,7 @@ public final class WorldPanel {
             if (client.snapshot().status() == SpotifyClient.Status.ACTIVE) {
                 dragMode = DRAG_VOLUME;
                 lastDragVolume = -1;
-                updateDrag(client, tx, false);
+                updateDrag(client, tx, false, false);
                 wasLeftDown = down;
                 return;
             }
@@ -2686,7 +2684,7 @@ public final class WorldPanel {
         }
     }
 
-    private static void updateDrag(SpotifyClient client, int textureX, boolean seek) {
+    private static void updateDrag(SpotifyClient client, int textureX, boolean seek, boolean finalUpdate) {
         if (seek) {
             SpotifyClient.Snapshot snapshot = client.snapshot();
             SpotifyClient.Track track = snapshot.track();
@@ -2705,7 +2703,7 @@ public final class WorldPanel {
             int target = (int) Math.round(fraction * 100.0);
             if (target != lastDragVolume) {
                 // Snapshot changes immediately; backend HTTP calls keep only the newest value.
-                client.volume(target, SpotifyPanelMod::say);
+                client.volume(target, finalUpdate, SpotifyPanelMod::say);
                 lastDragVolume = target;
             }
         }
