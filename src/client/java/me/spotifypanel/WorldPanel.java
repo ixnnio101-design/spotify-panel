@@ -277,6 +277,18 @@ public final class WorldPanel {
     private static List<SpotifyClient.Item> searchResults = List.of();
     private static long searchGeneration;
     private static long searchDebounceAtMs;
+    // Left-clicking a row opens an in-world context menu rendered on the existing panel surface.
+    private static final int QUICK_MENU_ROOT = 0, QUICK_MENU_PLAYLISTS = 1;
+    private static final int QUICK_PLAY = 0, QUICK_TOGGLE_LIKE = 1, QUICK_QUEUE = 2,
+            QUICK_ADD_TO_PLAYLIST = 3, QUICK_OPEN_ALBUM = 4, QUICK_OPEN_ARTIST = 5, QUICK_CLOSE = 6;
+    private static boolean quickMenuOpen;
+    private static int quickMenuView = QUICK_MENU_ROOT;
+    private static int quickMenuPage;
+    private static SpotifyClient.Item quickMenuItem;
+    private static SpotifyClient.LibraryEntry quickMenuSource;
+    // Album/artist pages opened from a song are temporary library selections; they do not
+    // alter the user's saved library or add synthetic icons to the sidebar.
+    private static SpotifyClient.LibraryEntry temporarySelectedEntry;
     // The search results now start immediately below the search housing, covering
     // the otherwise unused playlist-info surface. The taller area fits eight rows.
     private static final double SEARCH_RESULTS_TOP = 12.5;
@@ -781,6 +793,10 @@ public final class WorldPanel {
             if (previousChar != null) previousChar.invoke(window, codepoint);
         });
         previousKey = GLFW.glfwSetKeyCallback(handle, (window, key, scanCode, action, mods) -> {
+            if (quickMenuOpen && key == GLFW.GLFW_KEY_ESCAPE && action == GLFW.GLFW_PRESS) {
+                closeQuickMenu();
+                return;
+            }
             if (searchFocused) {
                 if (action == GLFW.GLFW_PRESS || action == GLFW.GLFW_REPEAT) {
                     boolean control = (mods & (GLFW.GLFW_MOD_CONTROL | GLFW.GLFW_MOD_SUPER)) != 0;
@@ -990,6 +1006,9 @@ public final class WorldPanel {
     }
 
     private static SpotifyClient.LibraryEntry selectedLibraryEntry(List<SpotifyClient.LibraryEntry> entries) {
+        if (temporarySelectedEntry != null && temporarySelectedEntry.key().equals(selectedLibraryKey)) {
+            return temporarySelectedEntry;
+        }
         if (entries.isEmpty()) {
             selectedLibraryKey = "";
             return null;
@@ -1604,6 +1623,7 @@ public final class WorldPanel {
         }
         paintNowPlaying(g, s);
         paintBottomPlayer(g, s);
+        if (quickMenuOpen) paintQuickActions(g);
 
         g.dispose();
         return image;
@@ -2524,6 +2544,281 @@ public final class WorldPanel {
                 .normal(0.0f, 1.0f, 0.0f);
     }
 
+
+    private static UiRect quickMenuRect() {
+        int x = px(-6.3);
+        int y = py(10.4);
+        return new UiRect(x, y, px(5.5) - x, 330);
+    }
+
+    private static void invalidateQuickMenuTexture() {
+        overlayInitialized = false;
+    }
+
+    private static void openQuickActions(SpotifyClient.Item item, SpotifyClient.LibraryEntry source) {
+        if (item == null) return;
+        quickMenuItem = item;
+        quickMenuSource = source;
+        quickMenuView = QUICK_MENU_ROOT;
+        quickMenuPage = 0;
+        quickMenuOpen = true;
+        invalidateQuickMenuTexture();
+    }
+
+    private static void closeQuickMenu() {
+        if (!quickMenuOpen) return;
+        quickMenuOpen = false;
+        quickMenuView = QUICK_MENU_ROOT;
+        quickMenuPage = 0;
+        quickMenuItem = null;
+        quickMenuSource = null;
+        invalidateQuickMenuTexture();
+    }
+
+    private static boolean isQuickTrack(SpotifyClient.Item item) {
+        return item != null && item.uri() != null && item.uri().startsWith("spotify:track:");
+    }
+
+    private static String quickAlbumUri(SpotifyClient.Item item, SpotifyClient.LibraryEntry source) {
+        if (item == null) return "";
+        if (item.albumUri() != null && !item.albumUri().isBlank()) return item.albumUri();
+        if (item.uri() != null && item.uri().startsWith("spotify:album:")) return item.uri();
+        if (source != null && "artist".equals(source.kind())
+                && item.uri() != null && item.uri().startsWith("spotify:album:")) return item.uri();
+        return "";
+    }
+
+    private static List<Integer> quickMenuActionIds() {
+        List<Integer> actions = new ArrayList<>();
+        actions.add(QUICK_PLAY);
+        if (isQuickTrack(quickMenuItem)) {
+            actions.add(QUICK_TOGGLE_LIKE);
+            actions.add(QUICK_QUEUE);
+            actions.add(QUICK_ADD_TO_PLAYLIST);
+        }
+        if (!quickAlbumUri(quickMenuItem, quickMenuSource).isEmpty()) actions.add(QUICK_OPEN_ALBUM);
+        if (quickMenuItem != null && quickMenuItem.artistUri() != null
+                && quickMenuItem.artistUri().startsWith("spotify:artist:")) actions.add(QUICK_OPEN_ARTIST);
+        actions.add(QUICK_CLOSE);
+        return actions;
+    }
+
+    private static String quickMenuActionLabel(int action) {
+        return switch (action) {
+            case QUICK_PLAY -> "▶  Воспроизвести";
+            case QUICK_TOGGLE_LIKE -> SpotifyPanelMod.spotify.isTrackLiked(quickMenuItem)
+                    ? "♥  Убрать из любимых" : "♡  Добавить в любимые";
+            case QUICK_QUEUE -> "＋  Добавить в очередь";
+            case QUICK_ADD_TO_PLAYLIST -> "≡  Добавить в плейлист…";
+            case QUICK_OPEN_ALBUM -> "▣  Открыть альбом";
+            case QUICK_OPEN_ARTIST -> "♪  Открыть исполнителя";
+            default -> "×  Закрыть меню";
+        };
+    }
+
+    private static List<SpotifyClient.LibraryEntry> quickMenuPlaylists() {
+        List<SpotifyClient.LibraryEntry> available = new ArrayList<>();
+        for (SpotifyClient.LibraryEntry entry : SpotifyPanelMod.spotify.library()) {
+            if ("playlist".equals(entry.kind())) available.add(entry);
+        }
+        return available;
+    }
+
+    private static void paintQuickActions(Graphics2D g) {
+        if (quickMenuItem == null) return;
+        UiRect rect = quickMenuRect();
+        int x = rect.x(), y = rect.y(), w = rect.width(), h = rect.height();
+
+        // Dim only the projected panel, then draw a clear, compact modal card over its rows.
+        g.setColor(new Color(0, 0, 0, 128));
+        g.fillRect(0, 0, UI_W, UI_H);
+        g.setColor(new Color(7, 12, 9, 252));
+        g.fillRect(x, y, w, h);
+        fillSteppedGradient(g, x + 2, y + 2, w - 4, 58,
+                new Color(24, 53, 35, 250), new Color(10, 25, 16, 250), 5);
+        paintPixelFrame(g, x, y, w, h, new Color(30, 215, 96, 235), 2, 9);
+        g.setColor(new Color(255, 255, 255, 34));
+        g.drawLine(x + 12, y + 62, x + w - 12, y + 62);
+
+        g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 13));
+        g.setColor(new Color(30, 235, 105));
+        drawUiText(g, quickMenuView == QUICK_MENU_PLAYLISTS ? "ДОБАВЛЕНИЕ В ПЛЕЙЛИСТ" : "ДЕЙСТВИЯ С ЭЛЕМЕНТОМ",
+                x + 16, y + 21, g.getColor());
+        g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 18));
+        g.setColor(Color.WHITE);
+        drawReadableText(g, fit(g, safe(quickMenuItem.title(), "Без названия"), w - 66),
+                x + 16, y + 44, Color.WHITE);
+        g.setFont(new Font(Font.SANS_SERIF, Font.PLAIN, 13));
+        drawReadableText(g, fit(g, safe(quickMenuItem.artists(), ""), w - 66),
+                x + 16, y + 59, new Color(190, 210, 196));
+
+        int rowTop = y + 76;
+        if (quickMenuView == QUICK_MENU_PLAYLISTS) {
+            g.setFont(new Font(Font.SANS_SERIF, Font.PLAIN, 13));
+            g.setColor(new Color(184, 203, 189));
+            drawUiText(g, "Выбери, куда добавить трек:", x + 16, y + 72, g.getColor());
+
+            List<SpotifyClient.LibraryEntry> playlists = quickMenuPlaylists();
+            int pageSize = 6;
+            int pageCount = Math.max(1, (playlists.size() + pageSize - 1) / pageSize);
+            quickMenuPage = Math.max(0, Math.min(quickMenuPage, pageCount - 1));
+            int first = quickMenuPage * pageSize;
+            for (int i = 0; i < pageSize; i++) {
+                int index = first + i;
+                int rowY = rowTop + i * 31;
+                g.setColor(index < playlists.size()
+                        ? new Color(20, 32, 24, 238) : new Color(10, 16, 12, 160));
+                g.fillRect(x + 12, rowY, w - 24, 28);
+                if (index < playlists.size()) {
+                    g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 15));
+                    g.setColor(Color.WHITE);
+                    drawReadableText(g, fit(g, playlists.get(index).name(), w - 54),
+                            x + 23, rowY + 19, Color.WHITE);
+                }
+            }
+            if (playlists.isEmpty()) {
+                g.setFont(new Font(Font.SANS_SERIF, Font.PLAIN, 15));
+                g.setColor(new Color(220, 228, 221));
+                drawUiText(g, "Список плейлистов пока не загружен.", x + 18, rowTop + 26, g.getColor());
+            }
+            int navY = y + 282;
+            g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 14));
+            g.setColor(new Color(210, 225, 214));
+            drawUiText(g, "‹  Назад", x + 18, navY + 18, g.getColor());
+            String pageLabel = (quickMenuPage + 1) + " / " + pageCount;
+            drawUiText(g, pageLabel, x + (w - g.getFontMetrics().stringWidth(pageLabel)) / 2,
+                    navY + 18, g.getColor());
+            drawUiText(g, "Вперёд  ›", x + w - 94, navY + 18, g.getColor());
+        } else {
+            List<Integer> actions = quickMenuActionIds();
+            for (int i = 0; i < actions.size(); i++) {
+                int rowY = rowTop + i * 34;
+                g.setColor(i % 2 == 0 ? new Color(18, 30, 22, 242) : new Color(11, 20, 14, 242));
+                g.fillRect(x + 12, rowY, w - 24, 31);
+                g.setColor(new Color(30, 215, 96, 85));
+                g.drawLine(x + 18, rowY + 30, x + w - 18, rowY + 30);
+                g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 16));
+                Color textColor = actions.get(i) == QUICK_CLOSE
+                        ? new Color(183, 197, 187) : new Color(241, 247, 242);
+                drawReadableText(g, quickMenuActionLabel(actions.get(i)), x + 24, rowY + 21, textColor);
+            }
+        }
+    }
+
+    private static void handleQuickMenuClick(int tx, int ty, SpotifyClient client) {
+        UiRect rect = quickMenuRect();
+        int x = rect.x(), y = rect.y(), w = rect.width();
+        if (tx < x || tx > x + w || ty < y || ty > y + rect.height()) {
+            closeQuickMenu();
+            return;
+        }
+        // Clicks in the title strip can always dismiss the menu.
+        if (tx >= x + w - 38 && ty <= y + 62) {
+            closeQuickMenu();
+            return;
+        }
+
+        if (quickMenuView == QUICK_MENU_PLAYLISTS) {
+            if (tx <= x + 90 && ty >= y + 270 && ty <= y + 320) {
+                quickMenuView = QUICK_MENU_ROOT;
+                quickMenuPage = 0;
+                invalidateQuickMenuTexture();
+                return;
+            }
+            List<SpotifyClient.LibraryEntry> playlists = quickMenuPlaylists();
+            int pageSize = 6;
+            int pageCount = Math.max(1, (playlists.size() + pageSize - 1) / pageSize);
+            int navY = y + 270;
+            if (ty >= navY && ty <= y + 322) {
+                if (tx >= x + w - 120) quickMenuPage = Math.min(pageCount - 1, quickMenuPage + 1);
+                else if (tx <= x + 120) quickMenuPage = Math.max(0, quickMenuPage - 1);
+                invalidateQuickMenuTexture();
+                return;
+            }
+            int rowTop = y + 76;
+            int rowIndex = (ty - rowTop) / 31;
+            int playlistIndex = quickMenuPage * pageSize + rowIndex;
+            if (ty >= rowTop && rowIndex >= 0 && rowIndex < pageSize
+                    && playlistIndex >= 0 && playlistIndex < playlists.size()) {
+                client.addToPlaylist(playlists.get(playlistIndex), quickMenuItem, SpotifyPanelMod::say);
+                closeQuickMenu();
+            }
+            return;
+        }
+
+        List<Integer> actions = quickMenuActionIds();
+        int rowIndex = (ty - (y + 76)) / 34;
+        if (ty < y + 76 || rowIndex < 0 || rowIndex >= actions.size()) return;
+        int action = actions.get(rowIndex);
+        switch (action) {
+            case QUICK_PLAY -> {
+                if (quickMenuSource == null) client.playSearchResult(quickMenuItem, SpotifyPanelMod::say);
+                else client.playLibraryItem(quickMenuSource, quickMenuItem, SpotifyPanelMod::say);
+                closeQuickMenu();
+            }
+            case QUICK_TOGGLE_LIKE -> {
+                client.setTrackSaved(quickMenuItem, !client.isTrackLiked(quickMenuItem), SpotifyPanelMod::say);
+                closeQuickMenu();
+            }
+            case QUICK_QUEUE -> {
+                client.addToQueue(quickMenuItem, SpotifyPanelMod::say);
+                closeQuickMenu();
+            }
+            case QUICK_ADD_TO_PLAYLIST -> {
+                quickMenuView = QUICK_MENU_PLAYLISTS;
+                quickMenuPage = 0;
+                invalidateQuickMenuTexture();
+            }
+            case QUICK_OPEN_ALBUM -> openQuickAlbum(client);
+            case QUICK_OPEN_ARTIST -> openQuickArtist(client);
+            default -> closeQuickMenu();
+        }
+    }
+
+    private static void openQuickAlbum(SpotifyClient client) {
+        String uri = quickAlbumUri(quickMenuItem, quickMenuSource);
+        String id = SpotifyClient.parseSpotifyId(uri, "album");
+        if (id == null) {
+            SpotifyPanelMod.say("Не удалось определить альбом Spotify.");
+            closeQuickMenu();
+            return;
+        }
+        SpotifyClient.Item item = quickMenuItem;
+        String name = item.albumName() == null || item.albumName().isBlank()
+                ? item.title() : item.albumName();
+        temporarySelectedEntry = new SpotifyClient.LibraryEntry(id, name, item.artists(), 0,
+                item.coverUrl(), uri, "album");
+        selectedLibraryKey = temporarySelectedEntry.key();
+        lastRequestedLibraryKey = "";
+        lastAnimatedLibraryKey = "";
+        trackScroll = 0;
+        trackScrollVisual = 0.0;
+        viewTransition = 0.0;
+        setSearchText("");
+        closeQuickMenu();
+    }
+
+    private static void openQuickArtist(SpotifyClient client) {
+        SpotifyClient.Item item = quickMenuItem;
+        String uri = item == null ? "" : item.artistUri();
+        String id = SpotifyClient.parseSpotifyId(uri, "artist");
+        if (id == null) {
+            SpotifyPanelMod.say("Не удалось определить исполнителя Spotify.");
+            closeQuickMenu();
+            return;
+        }
+        temporarySelectedEntry = new SpotifyClient.LibraryEntry(id,
+                safe(item.artistName(), "Исполнитель"), "Spotify", 0, "", uri, "artist");
+        selectedLibraryKey = temporarySelectedEntry.key();
+        lastRequestedLibraryKey = "";
+        lastAnimatedLibraryKey = "";
+        trackScroll = 0;
+        trackScrollVisual = 0.0;
+        viewTransition = 0.0;
+        setSearchText("");
+        closeQuickMenu();
+    }
+
     // -------------------------------------------------------------------- click handling against the model's world-space front
 
     private static void handleMouse(MinecraftClient mc, Vec3d cameraPos,
@@ -2541,6 +2836,7 @@ public final class WorldPanel {
 
         // When neither chat input nor panel interaction is active, preserve vanilla mouse control.
         if (!inputAvailable) {
+            closeQuickMenu();
             crosshairOnPanel = false;
             crosshairAimU = Double.NaN;
             searchFocused = false;
@@ -2622,6 +2918,13 @@ public final class WorldPanel {
             return;
         }
 
+        // The context menu owns clicks until it is dismissed or an action is chosen.
+        if (quickMenuOpen) {
+            handleQuickMenuClick(tx, ty, client);
+            wasLeftDown = down;
+            return;
+        }
+
         // Begin dragging the progress bar.
         if (ty >= progressY - 10 && ty <= progressY + 11
                 && tx >= progressX0 - 8 && tx <= progressX1 + 8) {
@@ -2676,6 +2979,8 @@ public final class WorldPanel {
             int entryIndex = Math.max(0, (int) Math.floor(Math.max(0.0, relativeSlot) + hitSideScroll));
             if (visibleSlot < 7 && entryIndex < libraryEntries.size()) {
                 SpotifyClient.LibraryEntry clickedEntry = libraryEntries.get(entryIndex);
+                temporarySelectedEntry = null;
+                closeQuickMenu();
                 selectedLibraryKey = clickedEntry.key();
                 trackScroll = 0;
                 lastRequestedLibraryKey = "";
@@ -2699,7 +3004,7 @@ public final class WorldPanel {
             int itemIndex = (int) Math.floor((ty - (py(SEARCH_RESULTS_TOP) + 59))
                     / (double) SEARCH_RESULT_ROW_HEIGHT + hitTrackScroll);
             if (itemIndex >= 0 && itemIndex < searchResults.size()) {
-                client.playSearchResult(searchResults.get(itemIndex), SpotifyPanelMod::say);
+                openQuickActions(searchResults.get(itemIndex), null);
             }
             wasLeftDown = down;
             return;
@@ -2714,7 +3019,7 @@ public final class WorldPanel {
             double hitTrackScroll = Double.isFinite(paintedTrackScroll) ? paintedTrackScroll : trackScrollVisual;
             int itemIndex = (int) Math.floor((ty - (py(9.2) + 43)) / 42.0 + hitTrackScroll);
             if (itemIndex >= 0 && itemIndex < items.size()) {
-                client.playLibraryItem(selected, items.get(itemIndex), SpotifyPanelMod::say);
+                openQuickActions(items.get(itemIndex), selected);
                 wasLeftDown = down;
                 return;
             }
