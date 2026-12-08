@@ -229,6 +229,107 @@ public final class LibraryManager {
 
 
 
+    /** True when the current saved-tracks cache contains this track. */
+    public boolean isTrackLiked(Item track) {
+        if (track == null || track.uri() == null || !track.uri().startsWith("spotify:track:")) return false;
+        List<Item> liked = cachedItems("saved_tracks:liked");
+        if (liked == null) return false;
+        for (Item item : liked) if (track.uri().equals(item.uri())) return true;
+        return false;
+    }
+
+    /** Save or remove a track from the user's Spotify library without blocking the render thread. */
+    public void setTrackSaved(Item track, boolean saved, Consumer<String> result) {
+        Consumer<String> callback = result == null ? ignored -> {} : result;
+        if (track == null || track.uri() == null || !track.uri().startsWith("spotify:track:")) {
+            callback.accept("Это действие доступно только для музыкальных треков.");
+            return;
+        }
+        if (!auth.isLoggedIn()) {
+            callback.accept("Сначала войди в Spotify: /spotify login.");
+            return;
+        }
+        exec.submit(() -> {
+            try {
+                String encodedUri = URLEncoder.encode(track.uri(), java.nio.charset.StandardCharsets.UTF_8);
+                HttpResponse<String> response = spotifyApi.send(
+                        saved ? "PUT" : "DELETE", "/me/library?uris=" + encodedUri, null);
+                int status = response.statusCode();
+                if (status != 200 && status != 204) {
+                    if (status == 401) auth.invalidate();
+                    String detail = SpotifyApi.apiMessage(response.body());
+                    callback.accept("Spotify: HTTP " + status + (detail.isEmpty() ? "" : " — " + detail));
+                    return;
+                }
+
+                spotifyApi.clearLibraryCache();
+                List<Item> current = cachedItems("saved_tracks:liked");
+                if (current != null) {
+                    ArrayList<Item> updated = new ArrayList<>(current);
+                    updated.removeIf(existing -> track.uri().equals(existing.uri()));
+                    if (saved) updated.add(0, track);
+                    List<Item> immutable = List.copyOf(updated);
+                    cacheItemsAndTimestamp("saved_tracks:liked", immutable);
+                    refreshLikedQueue(immutable);
+                }
+                callback.accept(saved ? "Трек добавлен в «Любимые треки»." : "Трек удалён из «Любимых треков».");
+            } catch (Exception e) {
+                callback.accept("Не удалось изменить медиатеку Spotify: " + SpotifyData.errText(e));
+            }
+        });
+    }
+
+    /** Append a track to one of the user's playlists using Spotify's current /items endpoint. */
+    public void addToPlaylist(LibraryEntry playlist, Item track, Consumer<String> result) {
+        Consumer<String> callback = result == null ? ignored -> {} : result;
+        if (playlist == null || !"playlist".equals(playlist.kind()) || playlist.id() == null
+                || playlist.id().isBlank() || track == null || track.uri() == null
+                || !track.uri().startsWith("spotify:track:")) {
+            callback.accept("Не удалось определить плейлист или трек.");
+            return;
+        }
+        if (!auth.isLoggedIn()) {
+            callback.accept("Сначала войди в Spotify: /spotify login.");
+            return;
+        }
+        exec.submit(() -> {
+            try {
+                JsonObject body = new JsonObject();
+                JsonArray uris = new JsonArray();
+                uris.add(track.uri());
+                body.add("uris", uris);
+                HttpResponse<String> response = spotifyApi.send(
+                        "POST", "/playlists/" + playlist.id() + "/items", body.toString());
+                int status = response.statusCode();
+                if (status != 201 && status != 200 && status != 204) {
+                    if (status == 401) auth.invalidate();
+                    String detail = SpotifyApi.apiMessage(response.body());
+                    callback.accept("Не удалось добавить трек: HTTP " + status
+                            + (detail.isEmpty() ? "" : " — " + detail));
+                    return;
+                }
+
+                String snapshotId = "";
+                try {
+                    if (response.body() != null && !response.body().isBlank()) {
+                        JsonObject payload = JsonParser.parseString(response.body()).getAsJsonObject();
+                        snapshotId = str(payload, "snapshot_id");
+                    }
+                } catch (RuntimeException ignored) {
+                }
+                if (!snapshotId.isEmpty()) playlistSnapshotIds.put(playlist.id(), snapshotId);
+                loadedPlaylistSnapshotIds.remove(playlist.key());
+                itemsTime.remove(playlist.key());
+                spotifyApi.invalidatePlaylistItems(playlist.id());
+                LibraryEntry active = visibleSelection;
+                if (active != null && active.key().equals(playlist.key())) requestItemsAsync(active, true);
+                callback.accept("Трек добавлен в плейлист «" + playlist.name() + "».");
+            } catch (Exception e) {
+                callback.accept("Не удалось добавить трек в плейлист: " + SpotifyData.errText(e));
+            }
+        });
+    }
+
     public void reloadPlaylists() {
         // Re-authentication or explicit library commands should observe the latest server state.
         spotifyApi.clearLibraryCache();
