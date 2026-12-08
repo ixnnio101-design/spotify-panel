@@ -918,6 +918,15 @@ public final class PlaybackController {
         control("PUT", "/me/player/repeat?state=" + mode, null, err);
     }
 
+    /** Add a track to Spotify's playback queue. Spotify requires Premium for this endpoint. */
+    public void addToQueue(Item item, Consumer<String> err) {
+        if (item == null || item.uri() == null || !item.uri().startsWith("spotify:track:")) {
+            err.accept("В очередь можно добавить только трек.");
+            return;
+        }
+        control("POST", "/me/player/queue?uri=" + encodeQuery(item.uri()), null, err);
+    }
+
     /** Играть плейлист/альбом/исполнителя; внешний запуск завершает навигацию по избранному. */
     public void playContext(String contextUri, String trackUri, Consumer<String> err) {
         endLikedSession();
