@@ -865,6 +865,10 @@ public final class WorldPanel {
     private static void updateScrollArea(MinecraftClient mc, Vec3d cameraPos,
                                          double cx, double cy, double cz, double wx, double wz, double nx, double nz) {
         scrollArea = 0;
+        if (quickMenuOpen) {
+            wheelDelta = 0;
+            return;
+        }
         boolean chatOpen = mc.currentScreen instanceof ChatScreen;
         boolean crosshairInput = interactionMode && mc.currentScreen == null;
         if (!chatOpen && !crosshairInput) {
