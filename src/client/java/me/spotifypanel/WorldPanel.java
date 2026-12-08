@@ -85,9 +85,9 @@ public final class WorldPanel {
     // The new 14-unit body is therefore slightly shorter, matching the supplied geometry.
     // The model is intentionally a thin, layered plane, not a set of extruded boxes.
     private static final double MODEL_Z_SCALE = MODEL_WIDTH / 22.0;
-    // The local X axis is the panel's front-to-back axis. A modest 2x scale
-    // gives the housing real thickness while keeping UI layers subtly raised.
-    private static final double MODEL_DEPTH_SCALE = MODEL_WIDTH / 22.0 * 2.0;
+    // Slightly increase separation between the existing Blockbench layers.
+    // The chassis itself stays behind the screen, so this adds depth without a bulky frame.
+    private static final double MODEL_DEPTH_SCALE = MODEL_WIDTH / 22.0 * 1.4;
     private static final double MODEL_Y_SCALE = 1.20 / 13.0;
     private static final double MODEL_HEIGHT = MODEL_Y_SCALE * 14.0;
     private static final double MODEL_OVERLAY_X = -0.28;
@@ -660,7 +660,7 @@ public final class WorldPanel {
         // Cancel that exact transform for this panel only; the rest of the world keeps bobbing.
         Matrix4f matrix = buildStablePanelMatrix(mc, player, matrices.peek().getPositionMatrix());
 
-        // Give the display a proper chassis before drawing its raised interface layers.
+        // A low-profile chassis sits behind the original face; existing UI planes remain in front.
         VertexConsumer material = context.consumers().getBuffer(RenderLayers.entityCutoutNoCull(MATERIAL_TEXTURE_ID));
         drawPanelHousing(material, matrix, cx, centerY, cz, wx, wz, nx, nz);
         for (ModelPart part : MODEL_PARTS) {
@@ -2450,101 +2450,38 @@ public final class WorldPanel {
     // -------------------------------------------------------------------- model geometry
 
     /**
-     * A compact, dark-green metal chassis around the floating display.
-     * The back plate, side walls and front lip are separate faces, so the panel
-     * has visible thickness when viewed while turning instead of reading as a flat card.
+     * Minimal graphite housing. The front edge remains behind the original
+     * Blockbench face, while four shaded sides reveal the panel's thickness
+     * when viewed obliquely. No extra ornaments are added to the UI.
      */
     private static void drawPanelHousing(VertexConsumer vc, Matrix4f matrix,
                                          double cx, double cy, double cz,
                                          double wx, double wz, double nx, double nz) {
-        final double backX = 1.15;
-        final double frontX = -0.62;
-        final double minY = -0.42;
-        final double maxY = 14.42;
-        final double minZ = -11.48;
-        final double maxZ = 11.48;
+        final double frontX = 0.12;
+        final double backX = 1.55;
+        final double minY = -0.18;
+        final double maxY = 14.18;
+        final double minZ = -11.18;
+        final double maxZ = 11.18;
 
-        // Rear shell.
+        // Plain rear shell, visible only from behind or at a steep angle.
         drawHousingQuad(vc, matrix, cx, cy, cz, wx, wz, nx, nz,
                 backX, minY, minZ, backX, minY, maxZ,
-                backX, maxY, maxZ, backX, maxY, minZ, 0xFF0A110D);
+                backX, maxY, maxZ, backX, maxY, minZ, 0xFF11171D);
 
-        // Four deep side walls. Their different shades create a readable bevel
-        // even though the panel's main display is viewed mostly from the front.
+        // Thin side walls. Their restrained tonal differences create a soft bevel.
         drawHousingQuad(vc, matrix, cx, cy, cz, wx, wz, nx, nz,
-                backX, minY, minZ, frontX, minY, minZ,
-                frontX, maxY, minZ, backX, maxY, minZ, 0xFF18271E);
+                frontX, minY, minZ, backX, minY, minZ,
+                backX, maxY, minZ, frontX, maxY, minZ, 0xFF252D35);
         drawHousingQuad(vc, matrix, cx, cy, cz, wx, wz, nx, nz,
-                backX, minY, maxZ, frontX, minY, maxZ,
-                frontX, maxY, maxZ, backX, maxY, maxZ, 0xFF101A14);
+                frontX, minY, maxZ, backX, minY, maxZ,
+                backX, maxY, maxZ, frontX, maxY, maxZ, 0xFF171E25);
         drawHousingQuad(vc, matrix, cx, cy, cz, wx, wz, nx, nz,
-                backX, maxY, minZ, frontX, maxY, minZ,
-                frontX, maxY, maxZ, backX, maxY, maxZ, 0xFF344A3B);
+                frontX, maxY, minZ, backX, maxY, minZ,
+                backX, maxY, maxZ, frontX, maxY, maxZ, 0xFF39434C);
         drawHousingQuad(vc, matrix, cx, cy, cz, wx, wz, nx, nz,
-                backX, minY, minZ, frontX, minY, minZ,
-                frontX, minY, maxZ, backX, minY, maxZ, 0xFF080D0A);
-
-        // A narrow front lip frames the screen without covering its controls.
-        drawHousingQuad(vc, matrix, cx, cy, cz, wx, wz, nx, nz,
-                frontX, maxY - 0.42, minZ, frontX, maxY, minZ,
-                frontX, maxY, maxZ, frontX, maxY - 0.42, maxZ, 0xFF24372B);
-        drawHousingQuad(vc, matrix, cx, cy, cz, wx, wz, nx, nz,
-                frontX, minY, minZ, frontX, minY + 0.42, minZ,
-                frontX, minY + 0.42, maxZ, frontX, minY, maxZ, 0xFF0D1711);
-        drawHousingQuad(vc, matrix, cx, cy, cz, wx, wz, nx, nz,
-                frontX, minY + 0.42, minZ, frontX, minY + 0.42, minZ + 0.36,
-                frontX, maxY - 0.42, minZ + 0.36, frontX, maxY - 0.42, minZ,
-                0xFF17261D);
-        drawHousingQuad(vc, matrix, cx, cy, cz, wx, wz, nx, nz,
-                frontX, minY + 0.42, maxZ - 0.36, frontX, minY + 0.42, maxZ,
-                frontX, maxY - 0.42, maxZ, frontX, maxY - 0.42, maxZ - 0.36,
-                0xFF111C15);
-
-        // Hairline green-metal trim along the outside edge of the frame.
-        final double trimX = frontX - 0.025;
-        drawHousingQuad(vc, matrix, cx, cy, cz, wx, wz, nx, nz,
-                trimX, maxY - 0.12, minZ + 0.18, trimX, maxY - 0.055, minZ + 0.18,
-                trimX, maxY - 0.055, maxZ - 0.18, trimX, maxY - 0.12, maxZ - 0.18,
-                0xFF607D68);
-        drawHousingQuad(vc, matrix, cx, cy, cz, wx, wz, nx, nz,
-                trimX, minY + 0.055, minZ + 0.18, trimX, minY + 0.12, minZ + 0.18,
-                trimX, minY + 0.12, maxZ - 0.18, trimX, minY + 0.055, maxZ - 0.18,
-                0xFF304B39);
-
-        // Four tiny metal fasteners sit on the outer corners of the bezel.
-        final double screwX = frontX - 0.035;
-        for (int side : new int[]{-1, 1}) {
-            double screwZ = side < 0 ? minZ + 0.12 : maxZ - 0.30;
-            for (int row = 0; row < 2; row++) {
-                double screwY = row == 0 ? minY + 0.12 : maxY - 0.30;
-                drawHousingQuad(vc, matrix, cx, cy, cz, wx, wz, nx, nz,
-                        screwX, screwY, screwZ, screwX, screwY + 0.18, screwZ,
-                        screwX, screwY + 0.18, screwZ + 0.18, screwX, screwY, screwZ + 0.18,
-                        0xFF53675A);
-                drawHousingQuad(vc, matrix, cx, cy, cz, wx, wz, nx, nz,
-                        screwX - 0.01, screwY + 0.065, screwZ + 0.065,
-                        screwX - 0.01, screwY + 0.115, screwZ + 0.065,
-                        screwX - 0.01, screwY + 0.115, screwZ + 0.115,
-                        screwX - 0.01, screwY + 0.065, screwZ + 0.115,
-                        0xFF17241B);
-            }
-        }
-
-        // Recessed ventilation grooves on the top edge; they become visible at an angle.
-        for (int i = 0; i < 4; i++) {
-            double ventZ = -1.6 + i * 0.48;
-            drawHousingQuad(vc, matrix, cx, cy, cz, wx, wz, nx, nz,
-                    0.25, maxY + 0.006, ventZ,
-                    0.25, maxY + 0.006, ventZ + 0.22,
-                    0.88, maxY + 0.006, ventZ + 0.22,
-                    0.88, maxY + 0.006, ventZ, 0xFF080E0A);
-        }
-
-        // A restrained Spotify-green status bar integrated into the lower lip.
-        drawHousingQuad(vc, matrix, cx, cy, cz, wx, wz, nx, nz,
-                trimX, minY + 0.19, -0.62, trimX, minY + 0.23, -0.62,
-                trimX, minY + 0.23, 0.62, trimX, minY + 0.19, 0.62,
-                0xFF1ED760);
+                frontX, minY, minZ, backX, minY, minZ,
+                backX, minY, maxZ, frontX, minY, maxZ, 0xFF080D12);
     }
 
     private static void drawHousingQuad(VertexConsumer vc, Matrix4f matrix,
