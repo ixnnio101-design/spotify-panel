@@ -1063,6 +1063,10 @@ public final class WorldPanel {
                                                      SpotifyClient.LibraryEntry selected,
                                                      List<SpotifyClient.Item> items,
                                                      boolean panelJustOpened, long now) {
+        // The modal menu is part of the same dynamic texture. Freeze the background while
+        // it is open so ordinary partial repaints cannot erase the menu or draw over it.
+        if (quickMenuOpen && overlayInitialized) return;
+
         String selectedKey = selected == null ? "" : selected.key();
         String trackUri = snapshot.track() == null ? "" : safe(snapshot.track().uri(), "");
         String trackTitle = snapshot.track() == null ? titleForInactive(snapshot)
@@ -2685,10 +2689,11 @@ public final class WorldPanel {
             g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 14));
             g.setColor(new Color(210, 225, 214));
             drawUiText(g, "‹  Назад", x + 18, navY + 18, g.getColor());
+            drawUiText(g, "‹ Стр.", x + 111, navY + 18, g.getColor());
             String pageLabel = (quickMenuPage + 1) + " / " + pageCount;
             drawUiText(g, pageLabel, x + (w - g.getFontMetrics().stringWidth(pageLabel)) / 2,
                     navY + 18, g.getColor());
-            drawUiText(g, "Вперёд  ›", x + w - 94, navY + 18, g.getColor());
+            drawUiText(g, "Стр. ›", x + w - 111, navY + 18, g.getColor());
         } else {
             List<Integer> actions = quickMenuActionIds();
             for (int i = 0; i < actions.size(); i++) {
@@ -2719,22 +2724,22 @@ public final class WorldPanel {
         }
 
         if (quickMenuView == QUICK_MENU_PLAYLISTS) {
-            if (tx <= x + 90 && ty >= y + 270 && ty <= y + 320) {
-                quickMenuView = QUICK_MENU_ROOT;
-                quickMenuPage = 0;
+            if (ty >= y + 270 && ty <= y + 320) {
+                if (tx <= x + 90) {
+                    quickMenuView = QUICK_MENU_ROOT;
+                    quickMenuPage = 0;
+                } else if (tx >= x + w - 145) {
+                    List<SpotifyClient.LibraryEntry> playlists = quickMenuPlaylists();
+                    int pageCount = Math.max(1, (playlists.size() + 5) / 6);
+                    quickMenuPage = Math.min(pageCount - 1, quickMenuPage + 1);
+                } else if (tx >= x + 90 && tx <= x + 145) {
+                    quickMenuPage = Math.max(0, quickMenuPage - 1);
+                }
                 invalidateQuickMenuTexture();
                 return;
             }
             List<SpotifyClient.LibraryEntry> playlists = quickMenuPlaylists();
             int pageSize = 6;
-            int pageCount = Math.max(1, (playlists.size() + pageSize - 1) / pageSize);
-            int navY = y + 270;
-            if (ty >= navY && ty <= y + 322) {
-                if (tx >= x + w - 120) quickMenuPage = Math.min(pageCount - 1, quickMenuPage + 1);
-                else if (tx <= x + 120) quickMenuPage = Math.max(0, quickMenuPage - 1);
-                invalidateQuickMenuTexture();
-                return;
-            }
             int rowTop = y + 76;
             int rowIndex = (ty - rowTop) / 31;
             int playlistIndex = quickMenuPage * pageSize + rowIndex;
