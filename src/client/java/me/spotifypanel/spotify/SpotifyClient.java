@@ -66,16 +66,20 @@ public final class SpotifyClient {
     }
 
     public record Item(String title, String artists, long durationMs, String uri, String albumUri,
-                       String coverUrl, String albumName, String isrc) {
+                       String coverUrl, String albumName, String isrc, String artistUri, String artistName) {
+        public Item(String title, String artists, long durationMs, String uri, String albumUri,
+                    String coverUrl, String albumName, String isrc) {
+            this(title, artists, durationMs, uri, albumUri, coverUrl, albumName, isrc, "", "");
+        }
         public Item(String title, String artists, long durationMs, String uri, String albumUri,
                     String coverUrl, String albumName) {
-            this(title, artists, durationMs, uri, albumUri, coverUrl, albumName, "");
+            this(title, artists, durationMs, uri, albumUri, coverUrl, albumName, "", "", "");
         }
         public Item(String title, String artists, long durationMs, String uri, String albumUri) {
-            this(title, artists, durationMs, uri, albumUri, "", "", "");
+            this(title, artists, durationMs, uri, albumUri, "", "", "", "", "");
         }
         public Item(String title, String artists, long durationMs, String uri) {
-            this(title, artists, durationMs, uri, "", "", "", "");
+            this(title, artists, durationMs, uri, "", "", "", "", "", "");
         }
     }
 
@@ -146,6 +150,10 @@ public final class SpotifyClient {
  public void playLibraryEntry(LibraryEntry entry,Consumer<String> err){playbackController.playLibraryEntry(entry,err);}
  public void playLibraryItem(LibraryEntry entry,Item item,Consumer<String> err){playbackController.playLibraryItem(entry,item,err);}
  public void playSearchResult(Item item,Consumer<String> err){playbackController.playSearchResult(item,err);}
+ public boolean isTrackLiked(Item item){return libraryManager.isTrackLiked(item);}
+ public void setTrackSaved(Item item,boolean saved,Consumer<String> result){libraryManager.setTrackSaved(item,saved,result);}
+ public void addToPlaylist(LibraryEntry playlist,Item item,Consumer<String> result){libraryManager.addToPlaylist(playlist,item,result);}
+ public void addToQueue(Item item,Consumer<String> result){playbackController.addToQueue(item,result);}
  public int[] pixels(String url,int size){return artworkManager.pixels(url,size);}
  public List<String> drainCompletedCoverUrls(){return artworkManager.drainCompletedCoverUrls();}public int coverAccentColor(String url){return artworkManager.coverAccentColor(url);}
  public void togglePlay(Consumer<String> err){playbackController.togglePlay(err);}public void play(Consumer<String> err){playbackController.play(err);}
