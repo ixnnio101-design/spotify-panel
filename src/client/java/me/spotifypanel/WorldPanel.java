@@ -105,6 +105,7 @@ public final class WorldPanel {
     private static final int FULL_BRIGHT = LightmapTextureManager.MAX_LIGHT_COORDINATE;
 
     private static final Identifier MATERIAL_TEXTURE_ID = Identifier.of("spotify-panel", "textures/misc/panel_material.png");
+    private static final Identifier QUICK_MATERIAL_TEXTURE_ID = Identifier.of("spotify-panel", "textures/misc/quick_panel_material.png");
     private static final Identifier OVERLAY_TEXTURE_ID = Identifier.of("spotify-panel", "dynamic/model_overlay");
     private static final Identifier QUICK_OVERLAY_TEXTURE_ID = Identifier.of("spotify-panel", "dynamic/quick_actions_overlay");
     private static NativeImageBackedTexture overlayTexture;
@@ -420,6 +421,7 @@ public final class WorldPanel {
     }
 
     private static int[] palette(String name) {
+        if (name.endsWith("_frame")) return new int[]{0xFF344238, 0xFF54765E};
         return switch (name) {
             case "main_body" -> new int[]{0xFF17201A, 0xFF35443A};
             case "playback_list_corpus" -> new int[]{0xFF111813, 0xFF29372E};
@@ -436,12 +438,11 @@ public final class WorldPanel {
             case "reduction_of_sound_amplification" -> new int[]{0xFF17231B, 0xFF3D6047};
             case "search_corpus" -> new int[]{0xFF080C09, 0xFF26332B};
             case "search" -> new int[]{0xFF1B2B21, 0xFF54765E};
-            case "button" -> new int[]{0xFF0C120E, 0xFF2C3B31};
-            case "button_like" -> new int[]{0xFF17231B, 0xFF46604D};
-            case "button_queue" -> new int[]{0xFF17231B, 0xFF46604D};
-            case "button_playlist" -> new int[]{0xFF17231B, 0xFF46604D};
-            case "button_album" -> new int[]{0xFF17231B, 0xFF46604D};
-            case "button_close" -> new int[]{0xFF17231B, 0xFF46604D};
+            case "button" -> new int[]{0xFF0C120E, 0xFF35443A};
+            case "button_header" -> new int[]{0xFF111813, 0xFF29372E};
+            case "button_like", "button_queue", "button_playlist", "button_album" ->
+                    new int[]{0xFF17231B, 0xFF3D6047};
+            case "button_close" -> new int[]{0xFF17231B, 0xFF3D6047};
             default -> new int[]{0xFF172019, 0xFF344238};
         };
     }
@@ -716,6 +717,8 @@ public final class WorldPanel {
 
         // The quick-action controls are independent physical planes in front of the main panel.
         if (quickMenuOpen) {
+            VertexConsumer quickMaterial = context.consumers().getBuffer(
+                    RenderLayers.entityCutoutNoCull(QUICK_MATERIAL_TEXTURE_ID));
             double slide = quickMenuAnimationOffset();
             for (ModelPart part : QUICK_MENU_MODEL_PARTS) {
                 if ("button_close".equals(part.name())) continue;
@@ -723,7 +726,7 @@ public final class WorldPanel {
                         part.x0() + slide, part.y0() + quickMenuVerticalOffset, part.z0(),
                         part.x1() + slide, part.y1() + quickMenuVerticalOffset, part.z1(),
                         part.frontColor(), part.sideColor());
-                drawModelPart(material, matrix, cx, centerY, cz, wx, wz, nx, nz, animated);
+                drawModelPart(quickMaterial, matrix, cx, centerY, cz, wx, wz, nx, nz, animated);
             }
         }
 
@@ -2663,11 +2666,11 @@ public final class WorldPanel {
 
     private static int quickMenuButtonAt(int tx, int ty) {
         double dy = quickMenuVerticalOffset;
-        if (insideModelButton(tx, ty, 5.05 + dy, 6.05 + dy, 5.25, 6.25)) return QUICK_BACK;
-        if (insideModelButton(tx, ty, 7.25 + dy, 8.35 + dy, -0.05, 4.85)) return QUICK_TOGGLE_LIKE;
-        if (insideModelButton(tx, ty, 5.75 + dy, 6.85 + dy, -0.05, 4.85)) return QUICK_QUEUE;
-        if (insideModelButton(tx, ty, 4.25 + dy, 5.35 + dy, -0.05, 4.85)) return QUICK_ADD_TO_PLAYLIST;
-        if (insideModelButton(tx, ty, 2.75 + dy, 3.85 + dy, -0.05, 4.85)) return QUICK_OPEN_ALBUM;
+        if (insideModelButton(tx, ty, 8.62 + dy, 9.48 + dy, 5.15, 6.18)) return QUICK_BACK;
+        if (insideModelButton(tx, ty, 7.22 + dy, 8.38 + dy, -0.05, 4.85)) return QUICK_TOGGLE_LIKE;
+        if (insideModelButton(tx, ty, 5.72 + dy, 6.88 + dy, -0.05, 4.85)) return QUICK_QUEUE;
+        if (insideModelButton(tx, ty, 4.22 + dy, 5.38 + dy, -0.05, 4.85)) return QUICK_ADD_TO_PLAYLIST;
+        if (insideModelButton(tx, ty, 2.72 + dy, 3.88 + dy, -0.05, 4.85)) return QUICK_OPEN_ALBUM;
         return -1;
     }
 
@@ -2723,7 +2726,7 @@ public final class WorldPanel {
     private static String quickMenuActionLabel(int action) {
         return switch (action) {
             case QUICK_TOGGLE_LIKE -> SpotifyPanelMod.spotify.isTrackLiked(quickMenuItem)
-                    ? "Убрать из избранного" : "В избранное";
+                    ? "Убрать" : "В избранное";
             case QUICK_QUEUE -> "В очередь";
             case QUICK_ADD_TO_PLAYLIST -> "В плейлист";
             case QUICK_OPEN_ALBUM -> "Открыть альбом";
@@ -2739,89 +2742,199 @@ public final class WorldPanel {
         return available;
     }
 
-    private static void drawQuickButtonLabel(Graphics2D g, String label,
-                                             double minY, double maxY, double minZ, double maxZ,
-                                             int fontSize, Color color) {
-        int left = px(minZ), right = px(maxZ);
-        int top = py(maxY), bottom = py(minY);
-        g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, fontSize));
-        String visible = fit(g, label, Math.max(20, right - left - 14));
-        int baseline = (top + bottom) / 2
-                + (g.getFontMetrics().getAscent() - g.getFontMetrics().getDescent()) / 2;
-        int x = left + Math.max(4, (right - left - g.getFontMetrics().stringWidth(visible)) / 2);
-        drawReadableText(g, visible, x, baseline, color);
+    /** Draw a compact track header using the same artwork treatment as the main player. */
+    private static void paintQuickTrackHeader(Graphics2D g) {
+        int coverSize = 32;
+        int coverX = px(-0.12) + 7;
+        int coverY = py(9.43) + 1;
+        int[] cover = SpotifyPanelMod.spotify.pixels(quickMenuItem.coverUrl(), 48);
+        drawCover(g, cover, 48, coverX, coverY, coverSize);
+
+        g.setColor(new Color(84, 118, 94, 210));
+        g.setStroke(new BasicStroke(1.0f));
+        g.drawRect(coverX - 1, coverY - 1, coverSize + 1, coverSize + 1);
+
+        int textLeft = px(0.86) + 4;
+        int textRight = px(5.02) - 7;
+        int textWidth = Math.max(32, textRight - textLeft);
+        String heading = quickMenuView == QUICK_MENU_PLAYLISTS
+                ? safe(quickMenuItem.title(), "ТРЕК")
+                : safe(quickMenuItem.title(), "ДЕЙСТВИЯ С ТРЕКОМ");
+
+        g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 14));
+        drawReadableText(g, fit(g, heading, textWidth), textLeft, py(9.16),
+                new Color(248, 251, 248));
+
+        g.setFont(new Font(Font.SANS_SERIF, Font.PLAIN, 11));
+        String artistLine = quickMenuView == QUICK_MENU_PLAYLISTS
+                ? "ДОБАВИТЬ В ПЛЕЙЛИСТ"
+                : safe(quickMenuItem.artists(), " ");
+        drawReadableText(g, fit(g, artistLine, textWidth), textLeft, py(8.73),
+                new Color(165, 184, 171));
+
+        // A short green rule echoes the accent used by the library icon rail.
+        g.setColor(new Color(30, 215, 96, 220));
+        g.fillRoundRect(textLeft, py(9.48), 19, 2, 2, 2);
+
+        g.setColor(new Color(53, 68, 58, 210));
+        g.setStroke(new BasicStroke(1.0f));
+        g.drawLine(px(-0.12), py(8.42), px(4.98), py(8.42));
     }
 
-    /** Paint clean, readable typography over the supplied Blockbench button geometry. */
+    private static void drawQuickActionIcon(Graphics2D g, int action, int cx, int cy,
+                                            Color color) {
+        Color oldColor = g.getColor();
+        java.awt.Stroke oldStroke = g.getStroke();
+        g.setColor(color);
+        g.setStroke(new BasicStroke(1.8f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+
+        switch (action) {
+            case QUICK_TOGGLE_LIKE -> {
+                Path2D heart = new Path2D.Double();
+                heart.moveTo(cx, cy + 7);
+                heart.curveTo(cx - 2, cy + 5, cx - 8, cy + 1, cx - 8, cy - 3);
+                heart.curveTo(cx - 8, cy - 8, cx - 2, cy - 9, cx, cy - 4);
+                heart.curveTo(cx + 2, cy - 9, cx + 8, cy - 8, cx + 8, cy - 3);
+                heart.curveTo(cx + 8, cy + 1, cx + 2, cy + 5, cx, cy + 7);
+                g.fill(heart);
+            }
+            case QUICK_QUEUE -> {
+                g.drawLine(cx - 7, cy - 5, cx + 3, cy - 5);
+                g.drawLine(cx - 7, cy, cx + 3, cy);
+                g.drawLine(cx - 7, cy + 5, cx + 1, cy + 5);
+                g.drawLine(cx + 5, cy + 1, cx + 5, cy + 8);
+                g.drawLine(cx + 2, cy + 5, cx + 8, cy + 5);
+            }
+            case QUICK_ADD_TO_PLAYLIST -> {
+                g.drawRoundRect(cx - 7, cy - 7, 14, 14, 3, 3);
+                g.drawLine(cx - 4, cy - 3, cx + 3, cy - 3);
+                g.drawLine(cx - 4, cy, cx + 3, cy);
+                g.drawLine(cx - 4, cy + 3, cx + 1, cy + 3);
+            }
+            case QUICK_OPEN_ALBUM -> {
+                g.drawOval(cx - 8, cy - 8, 16, 16);
+                g.drawOval(cx - 4, cy - 4, 8, 8);
+                g.fillOval(cx - 1, cy - 1, 2, 2);
+            }
+            default -> g.drawOval(cx - 6, cy - 6, 12, 12);
+        }
+
+        g.setStroke(oldStroke);
+        g.setColor(oldColor);
+    }
+
+    private static void drawQuickActionRow(Graphics2D g, String label, int icon,
+                                           double minY, double maxY,
+                                           boolean enabled, boolean selected) {
+        int left = px(-0.05) + 6;
+        int right = px(4.85) - 7;
+        int top = py(maxY);
+        int bottom = py(minY);
+        int centerY = (top + bottom) / 2;
+
+        int wellSize = 23;
+        int wellX = left + 2;
+        int wellY = centerY - wellSize / 2;
+
+        g.setColor(selected
+                ? new Color(26, 57, 39, 248)
+                : new Color(27, 43, 33, 242));
+        g.fillRoundRect(wellX, wellY, wellSize, wellSize, 5, 5);
+        g.setColor(selected
+                ? new Color(84, 118, 94, 220)
+                : new Color(53, 68, 58, 190));
+        g.setStroke(new BasicStroke(1.0f));
+        g.drawRoundRect(wellX, wellY, wellSize, wellSize, 5, 5);
+
+        Color iconColor = !enabled
+                ? new Color(105, 121, 110)
+                : (selected ? new Color(30, 215, 96) : new Color(196, 211, 199));
+        drawQuickActionIcon(g, icon, wellX + wellSize / 2, centerY, iconColor);
+
+        int textX = wellX + wellSize + 9;
+        int arrowX = right - 5;
+        int maxWidth = Math.max(30, arrowX - textX - 9);
+        g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 14));
+        String visible = fit(g, label, maxWidth);
+        int baseline = centerY
+                + (g.getFontMetrics().getAscent() - g.getFontMetrics().getDescent()) / 2;
+        drawReadableText(g, visible, textX, baseline,
+                enabled ? new Color(241, 247, 242) : new Color(133, 148, 137));
+
+        if (enabled) {
+            g.setColor(selected ? new Color(30, 215, 96) : new Color(110, 132, 116));
+            g.setStroke(new BasicStroke(1.5f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+            g.drawLine(arrowX - 2, centerY - 4, arrowX + 2, centerY);
+            g.drawLine(arrowX + 2, centerY, arrowX - 2, centerY + 4);
+        }
+    }
+
+    private static void paintQuickBackControl(Graphics2D g) {
+        int left = px(5.15), right = px(6.18);
+        int top = py(9.48), bottom = py(8.62);
+        int diameter = Math.min(right - left, bottom - top) - 3;
+        int x = left + (right - left - diameter) / 2;
+        int y = top + (bottom - top - diameter) / 2;
+
+        g.setColor(new Color(17, 26, 21, 248));
+        g.fillOval(x, y, diameter, diameter);
+        g.setColor(new Color(84, 118, 94, 235));
+        g.setStroke(new BasicStroke(1.25f));
+        g.drawOval(x, y, diameter, diameter);
+
+        int cx = x + diameter / 2;
+        int cy = y + diameter / 2;
+        g.setColor(new Color(238, 246, 240));
+        g.setStroke(new BasicStroke(1.9f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+        g.drawLine(cx + 5, cy, cx - 5, cy);
+        g.drawLine(cx - 5, cy, cx - 1, cy - 4);
+        g.drawLine(cx - 5, cy, cx - 1, cy + 4);
+    }
+
+    /** Paint the compact menu as a continuation of the main panel, not a separate player. */
     private static void paintQuickActions(Graphics2D g) {
         if (quickMenuItem == null) return;
-        Color text = new Color(245, 249, 246);
-        int textLeft = px(-0.05) + 10;
-        int textRight = px(4.85) - 10;
-        int textWidth = textRight - textLeft;
+        paintQuickTrackHeader(g);
 
-        String heading = quickMenuView == QUICK_MENU_PLAYLISTS
-                ? "ВЫБЕРИ ПЛЕЙЛИСТ"
-                : safe(quickMenuItem.title(), "ДЕЙСТВИЯ С ТРЕКОМ");
-        g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 17));
-        String visibleHeading = fit(g, heading, textWidth);
-        drawReadableText(g, visibleHeading, textLeft, py(9.18), new Color(250, 253, 251));
-
-        g.setFont(new Font(Font.SANS_SERIF, Font.PLAIN, 13));
-        String artistLine = safe(quickMenuItem.artists(), " ");
-        String visibleArtist = fit(g, artistLine, textWidth);
-        drawReadableText(g, visibleArtist, textLeft, py(8.72), new Color(177, 194, 183));
+        double[][] rows = {
+                {7.22, 8.38}, {5.72, 6.88}, {4.22, 5.38}, {2.72, 3.88}
+        };
 
         if (quickMenuView == QUICK_MENU_PLAYLISTS) {
             List<SpotifyClient.LibraryEntry> playlists = quickMenuPlaylists();
             int pageSize = 4;
             int pageCount = Math.max(1, (playlists.size() + pageSize - 1) / pageSize);
             quickMenuPage = Math.max(0, Math.min(quickMenuPage, pageCount - 1));
-            String pageLabel = (quickMenuPage + 1) + "/" + pageCount;
-            g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 12));
-            drawUiText(g, pageLabel, px(5.1), py(5.55), new Color(205, 218, 210));
 
-            double[][] rows = {
-                    {7.25, 8.35}, {5.75, 6.85}, {4.25, 5.35}, {2.75, 3.85}
-            };
             for (int slot = 0; slot < pageSize; slot++) {
                 int index = quickMenuPage * pageSize + slot;
-                String label = index < playlists.size() ? playlists.get(index).name() : "—";
-                drawQuickButtonLabel(g, label, rows[slot][0], rows[slot][1],
-                        -0.05, 4.85, 15,
-                        index < playlists.size() ? text : new Color(135, 148, 139));
+                boolean available = index < playlists.size();
+                String label = available ? playlists.get(index).name() : "—";
+                drawQuickActionRow(g, label, QUICK_ADD_TO_PLAYLIST,
+                        rows[slot][0], rows[slot][1], available, false);
             }
+
+            g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 10));
+            String pageLabel = (quickMenuPage + 1) + " / " + pageCount;
+            drawReadableText(g, pageLabel, px(4.35), py(2.48),
+                    new Color(142, 160, 148));
         } else {
-            drawQuickButtonLabel(g, quickMenuActionLabel(QUICK_TOGGLE_LIKE),
-                    7.25, 8.35, -0.05, 4.85, 16, text);
-            drawQuickButtonLabel(g, quickMenuActionLabel(QUICK_QUEUE),
-                    5.75, 6.85, -0.05, 4.85, 16, text);
-            drawQuickButtonLabel(g, quickMenuActionLabel(QUICK_ADD_TO_PLAYLIST),
-                    4.25, 5.35, -0.05, 4.85, 16, text);
+            boolean liked = SpotifyPanelMod.spotify.isTrackLiked(quickMenuItem);
             boolean hasAlbum = !quickAlbumUri(quickMenuItem, quickMenuSource).isEmpty();
-            drawQuickButtonLabel(g, quickMenuActionLabel(QUICK_OPEN_ALBUM),
-                    2.75, 3.85, -0.05, 4.85, 16,
-                    hasAlbum ? text : new Color(151, 162, 154));
+
+            drawQuickActionRow(g, quickMenuActionLabel(QUICK_TOGGLE_LIKE),
+                    QUICK_TOGGLE_LIKE, rows[0][0], rows[0][1], true, liked);
+            drawQuickActionRow(g, quickMenuActionLabel(QUICK_QUEUE),
+                    QUICK_QUEUE, rows[1][0], rows[1][1], true, false);
+            drawQuickActionRow(g, quickMenuActionLabel(QUICK_ADD_TO_PLAYLIST),
+                    QUICK_ADD_TO_PLAYLIST, rows[2][0], rows[2][1], true, false);
+            drawQuickActionRow(g, quickMenuActionLabel(QUICK_OPEN_ALBUM),
+                    QUICK_OPEN_ALBUM, rows[3][0], rows[3][1], hasAlbum, false);
         }
 
-        // Draw the back button as a circle; the square Blockbench plane is omitted.
-        int left = px(5.25), right = px(6.25);
-        int top = py(6.05), bottom = py(5.05);
-        int diameter = Math.min(right - left, bottom - top) - 5;
-        int circleX = left + (right - left - diameter) / 2;
-        int circleY = top + (bottom - top - diameter) / 2;
-        g.setColor(new Color(17, 26, 21, 248));
-        g.fillOval(circleX, circleY, diameter, diameter);
-        g.setColor(new Color(116, 139, 124, 220));
-        g.setStroke(new BasicStroke(1.6f));
-        g.drawOval(circleX, circleY, diameter, diameter);
-        g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 22));
-        String arrow = "←";
-        int arrowX = circleX + (diameter - g.getFontMetrics().stringWidth(arrow)) / 2;
-        int arrowY = circleY + (diameter + g.getFontMetrics().getAscent()
-                - g.getFontMetrics().getDescent()) / 2;
-        drawReadableText(g, arrow, arrowX, arrowY, new Color(240, 247, 242));
+        paintQuickBackControl(g);
     }
+
     private static void handleQuickMenuClick(int tx, int ty, SpotifyClient client) {
         if (!insideQuickMenuSurface(tx, ty)) {
             closeQuickMenu();
