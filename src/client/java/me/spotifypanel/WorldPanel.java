@@ -89,9 +89,10 @@ public final class WorldPanel {
     private static final double MODEL_Y_SCALE = 1.20 / 13.0;
     private static final double MODEL_HEIGHT = MODEL_Y_SCALE * 14.0;
     private static final double MODEL_OVERLAY_X = -0.28;
-    private static final double QUICK_MODEL_OVERLAY_X = -1.18;
+    // The mini model sits clearly in front of the main panel instead of sharing its surface.
+    private static final double QUICK_MODEL_OVERLAY_X = -2.08;
     private static final double MODEL_CENTER_Y = 7.0;
-    private static final double QUICK_MIN_Y = 2.5, QUICK_MAX_Y = 8.6;
+    private static final double QUICK_MIN_Y = 2.5, QUICK_MAX_Y = 9.6;
     private static final double QUICK_MIN_Z = -0.3, QUICK_MAX_Z = 6.25;
     private static final double QUICK_CENTER_Y = (QUICK_MIN_Y + QUICK_MAX_Y) * 0.5;
     private static final double QUICK_CENTER_Z = (QUICK_MIN_Z + QUICK_MAX_Z) * 0.5;
@@ -295,6 +296,8 @@ public final class WorldPanel {
     private static final int QUICK_TOGGLE_LIKE = 0, QUICK_QUEUE = 1,
             QUICK_ADD_TO_PLAYLIST = 2, QUICK_OPEN_ALBUM = 3, QUICK_BACK = 4;
     private static boolean quickMenuOpen;
+    private static double quickMenuVerticalOffset;
+    private static long quickMenuAnimationStartNs;
     private static int quickMenuView = QUICK_MENU_ROOT;
     private static int quickMenuPage;
     private static SpotifyClient.Item quickMenuItem;
@@ -434,11 +437,11 @@ public final class WorldPanel {
             case "search_corpus" -> new int[]{0xFF080C09, 0xFF26332B};
             case "search" -> new int[]{0xFF1B2B21, 0xFF54765E};
             case "button" -> new int[]{0xFF0C120E, 0xFF2C3B31};
-            case "button_like" -> new int[]{0xFF173B25, 0xFF1ED760};
+            case "button_like" -> new int[]{0xFF17231B, 0xFF46604D};
             case "button_queue" -> new int[]{0xFF17231B, 0xFF46604D};
             case "button_playlist" -> new int[]{0xFF17231B, 0xFF46604D};
             case "button_album" -> new int[]{0xFF17231B, 0xFF46604D};
-            case "button_close" -> new int[]{0xFF1B3A27, 0xFF1ED760};
+            case "button_close" -> new int[]{0xFF17231B, 0xFF46604D};
             default -> new int[]{0xFF172019, 0xFF344238};
         };
     }
@@ -713,8 +716,14 @@ public final class WorldPanel {
 
         // The quick-action controls are independent physical planes in front of the main panel.
         if (quickMenuOpen) {
+            double slide = quickMenuAnimationOffset();
             for (ModelPart part : QUICK_MENU_MODEL_PARTS) {
-                drawModelPart(material, matrix, cx, centerY, cz, wx, wz, nx, nz, part);
+                if ("button_close".equals(part.name())) continue;
+                ModelPart animated = new ModelPart(part.name(),
+                        part.x0() + slide, part.y0() + quickMenuVerticalOffset, part.z0(),
+                        part.x1() + slide, part.y1() + quickMenuVerticalOffset, part.z1(),
+                        part.frontColor(), part.sideColor());
+                drawModelPart(material, matrix, cx, centerY, cz, wx, wz, nx, nz, animated);
             }
         }
 
@@ -1090,6 +1099,7 @@ public final class WorldPanel {
         g.fillRect(0, 0, TEX_W, TEX_H);
         g.setComposite(java.awt.AlphaComposite.SrcOver);
         g.scale(RENDER_SCALE, RENDER_SCALE);
+        g.translate(0.0, -quickMenuVerticalOffset * UI_H / 14.0);
         prepare(g);
         paintQuickActions(g);
         g.dispose();
@@ -2607,16 +2617,20 @@ public final class WorldPanel {
                                           double cx, double cy, double cz, double wx, double wz, double nx, double nz) {
         if (quickOverlayTexture == null) return;
         VertexConsumer vc = context.consumers().getBuffer(RenderLayers.entityCutoutNoCull(QUICK_OVERLAY_TEXTURE_ID));
-        Vec3d p0 = modelPoint(QUICK_MODEL_OVERLAY_X, QUICK_MIN_Y, QUICK_MIN_Z, cx, cy, cz, wx, wz, nx, nz);
-        Vec3d p1 = modelPoint(QUICK_MODEL_OVERLAY_X, QUICK_MIN_Y, QUICK_MAX_Z, cx, cy, cz, wx, wz, nx, nz);
-        Vec3d p2 = modelPoint(QUICK_MODEL_OVERLAY_X, QUICK_MAX_Y, QUICK_MAX_Z, cx, cy, cz, wx, wz, nx, nz);
-        Vec3d p3 = modelPoint(QUICK_MODEL_OVERLAY_X, QUICK_MAX_Y, QUICK_MIN_Z, cx, cy, cz, wx, wz, nx, nz);
+        double slide = quickMenuAnimationOffset();
+        double minY = QUICK_MIN_Y + quickMenuVerticalOffset;
+        double maxY = QUICK_MAX_Y + quickMenuVerticalOffset;
+        double planeX = QUICK_MODEL_OVERLAY_X + slide;
+        Vec3d p0 = modelPoint(planeX, minY, QUICK_MIN_Z, cx, cy, cz, wx, wz, nx, nz);
+        Vec3d p1 = modelPoint(planeX, minY, QUICK_MAX_Z, cx, cy, cz, wx, wz, nx, nz);
+        Vec3d p2 = modelPoint(planeX, maxY, QUICK_MAX_Z, cx, cy, cz, wx, wz, nx, nz);
+        Vec3d p3 = modelPoint(planeX, maxY, QUICK_MIN_Z, cx, cy, cz, wx, wz, nx, nz);
 
         // These UVs are the mini-panel's rectangle inside the main logical UI coordinate system.
         float u0 = (float) ((QUICK_MIN_Z + 11.0) / 22.0);
         float u1 = (float) ((QUICK_MAX_Z + 11.0) / 22.0);
-        float vTop = (float) ((14.0 - QUICK_MAX_Y) / 14.0);
-        float vBottom = (float) ((14.0 - QUICK_MIN_Y) / 14.0);
+        float vTop = (float) ((14.0 - maxY) / 14.0);
+        float vBottom = (float) ((14.0 - minY) / 14.0);
         overlayVertex(vc, matrix, p0, u0, vBottom);
         overlayVertex(vc, matrix, p1, u1, vBottom);
         overlayVertex(vc, matrix, p2, u1, vTop);
@@ -2643,16 +2657,17 @@ public final class WorldPanel {
     }
 
     private static boolean insideQuickMenuSurface(int tx, int ty) {
-        return insideModelButton(tx, ty, QUICK_MIN_Y, QUICK_MAX_Y, QUICK_MIN_Z, QUICK_MAX_Z);
+        return insideModelButton(tx, ty, QUICK_MIN_Y + quickMenuVerticalOffset,
+                QUICK_MAX_Y + quickMenuVerticalOffset, QUICK_MIN_Z, QUICK_MAX_Z);
     }
 
     private static int quickMenuButtonAt(int tx, int ty) {
-        // button_close is the arrow/back button in the supplied model.
-        if (insideModelButton(tx, ty, 5.05, 6.05, 5.25, 6.25)) return QUICK_BACK;
-        if (insideModelButton(tx, ty, 7.25, 8.35, -0.05, 4.85)) return QUICK_TOGGLE_LIKE;
-        if (insideModelButton(tx, ty, 5.75, 6.85, -0.05, 4.85)) return QUICK_QUEUE;
-        if (insideModelButton(tx, ty, 4.25, 5.35, -0.05, 4.85)) return QUICK_ADD_TO_PLAYLIST;
-        if (insideModelButton(tx, ty, 2.75, 3.85, -0.05, 4.85)) return QUICK_OPEN_ALBUM;
+        double dy = quickMenuVerticalOffset;
+        if (insideModelButton(tx, ty, 5.05 + dy, 6.05 + dy, 5.25, 6.25)) return QUICK_BACK;
+        if (insideModelButton(tx, ty, 7.25 + dy, 8.35 + dy, -0.05, 4.85)) return QUICK_TOGGLE_LIKE;
+        if (insideModelButton(tx, ty, 5.75 + dy, 6.85 + dy, -0.05, 4.85)) return QUICK_QUEUE;
+        if (insideModelButton(tx, ty, 4.25 + dy, 5.35 + dy, -0.05, 4.85)) return QUICK_ADD_TO_PLAYLIST;
+        if (insideModelButton(tx, ty, 2.75 + dy, 3.85 + dy, -0.05, 4.85)) return QUICK_OPEN_ALBUM;
         return -1;
     }
 
@@ -2660,14 +2675,26 @@ public final class WorldPanel {
         quickOverlayDirty = true;
     }
 
-    private static void openQuickActions(SpotifyClient.Item item, SpotifyClient.LibraryEntry source) {
+    private static void openQuickActions(SpotifyClient.Item item, SpotifyClient.LibraryEntry source,
+                                         double anchorModelY) {
         if (item == null) return;
         quickMenuItem = item;
         quickMenuSource = source;
         quickMenuView = QUICK_MENU_ROOT;
         quickMenuPage = 0;
+        double targetOffset = anchorModelY - QUICK_CENTER_Y;
+        quickMenuVerticalOffset = Math.max(-2.2, Math.min(4.1, targetOffset));
+        quickMenuAnimationStartNs = System.nanoTime();
         quickMenuOpen = true;
         invalidateQuickMenuTexture();
+    }
+
+    private static double quickMenuAnimationOffset() {
+        if (!quickMenuOpen || quickMenuAnimationStartNs == 0L) return 0.0;
+        double progress = Math.max(0.0, Math.min(1.0,
+                (System.nanoTime() - quickMenuAnimationStartNs) / 220_000_000.0));
+        double inverse = 1.0 - progress;
+        return 0.48 * inverse * inverse * inverse;
     }
 
     private static void closeQuickMenu() {
@@ -2696,9 +2723,9 @@ public final class WorldPanel {
     private static String quickMenuActionLabel(int action) {
         return switch (action) {
             case QUICK_TOGGLE_LIKE -> SpotifyPanelMod.spotify.isTrackLiked(quickMenuItem)
-                    ? "♥ Убрать из избранного" : "♡ Добавить в избранное";
-            case QUICK_QUEUE -> "Добавить в очередь";
-            case QUICK_ADD_TO_PLAYLIST -> "Добавить в плейлист";
+                    ? "Убрать из избранного" : "В избранное";
+            case QUICK_QUEUE -> "В очередь";
+            case QUICK_ADD_TO_PLAYLIST -> "В плейлист";
             case QUICK_OPEN_ALBUM -> "Открыть альбом";
             default -> "";
         };
@@ -2725,20 +2752,25 @@ public final class WorldPanel {
         drawReadableText(g, visible, x, baseline, color);
     }
 
-    /** Paint only labels/icons over the real button geometry; no flat card is drawn. */
+    /** Paint clean, readable typography over the supplied Blockbench button geometry. */
     private static void paintQuickActions(Graphics2D g) {
         if (quickMenuItem == null) return;
-        Color text = new Color(245, 250, 246);
+        Color text = new Color(245, 249, 246);
+        int textLeft = px(-0.05) + 10;
+        int textRight = px(4.85) - 10;
+        int textWidth = textRight - textLeft;
 
-        // The narrow header belongs to the free strip above the first physical button.
         String heading = quickMenuView == QUICK_MENU_PLAYLISTS
                 ? "ВЫБЕРИ ПЛЕЙЛИСТ"
                 : safe(quickMenuItem.title(), "ДЕЙСТВИЯ С ТРЕКОМ");
-        g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 10));
-        String visibleHeading = fit(g, heading, px(4.8) - px(-0.2));
-        int headingX = px(-0.2) + Math.max(2, (px(4.8) - px(-0.2)
-                - g.getFontMetrics().stringWidth(visibleHeading)) / 2);
-        drawReadableText(g, visibleHeading, headingX, py(8.43), new Color(228, 244, 233));
+        g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 17));
+        String visibleHeading = fit(g, heading, textWidth);
+        drawReadableText(g, visibleHeading, textLeft, py(9.18), new Color(250, 253, 251));
+
+        g.setFont(new Font(Font.SANS_SERIF, Font.PLAIN, 13));
+        String artistLine = safe(quickMenuItem.artists(), " ");
+        String visibleArtist = fit(g, artistLine, textWidth);
+        drawReadableText(g, visibleArtist, textLeft, py(8.72), new Color(177, 194, 183));
 
         if (quickMenuView == QUICK_MENU_PLAYLISTS) {
             List<SpotifyClient.LibraryEntry> playlists = quickMenuPlaylists();
@@ -2746,8 +2778,8 @@ public final class WorldPanel {
             int pageCount = Math.max(1, (playlists.size() + pageSize - 1) / pageSize);
             quickMenuPage = Math.max(0, Math.min(quickMenuPage, pageCount - 1));
             String pageLabel = (quickMenuPage + 1) + "/" + pageCount;
-            g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 9));
-            drawUiText(g, pageLabel, px(5.1), py(5.55), new Color(177, 218, 188));
+            g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 12));
+            drawUiText(g, pageLabel, px(5.1), py(5.55), new Color(205, 218, 210));
 
             double[][] rows = {
                     {7.25, 8.35}, {5.75, 6.85}, {4.25, 5.35}, {2.75, 3.85}
@@ -2756,27 +2788,40 @@ public final class WorldPanel {
                 int index = quickMenuPage * pageSize + slot;
                 String label = index < playlists.size() ? playlists.get(index).name() : "—";
                 drawQuickButtonLabel(g, label, rows[slot][0], rows[slot][1],
-                        -0.05, 4.85, 13,
-                        index < playlists.size() ? text : new Color(110, 125, 114));
+                        -0.05, 4.85, 15,
+                        index < playlists.size() ? text : new Color(135, 148, 139));
             }
         } else {
             drawQuickButtonLabel(g, quickMenuActionLabel(QUICK_TOGGLE_LIKE),
-                    7.25, 8.35, -0.05, 4.85, 13, text);
+                    7.25, 8.35, -0.05, 4.85, 16, text);
             drawQuickButtonLabel(g, quickMenuActionLabel(QUICK_QUEUE),
-                    5.75, 6.85, -0.05, 4.85, 14, text);
+                    5.75, 6.85, -0.05, 4.85, 16, text);
             drawQuickButtonLabel(g, quickMenuActionLabel(QUICK_ADD_TO_PLAYLIST),
-                    4.25, 5.35, -0.05, 4.85, 14, text);
+                    4.25, 5.35, -0.05, 4.85, 16, text);
             boolean hasAlbum = !quickAlbumUri(quickMenuItem, quickMenuSource).isEmpty();
             drawQuickButtonLabel(g, quickMenuActionLabel(QUICK_OPEN_ALBUM),
-                    2.75, 3.85, -0.05, 4.85, 14,
-                    hasAlbum ? text : new Color(112, 124, 115));
+                    2.75, 3.85, -0.05, 4.85, 16,
+                    hasAlbum ? text : new Color(151, 162, 154));
         }
 
-        // button_close IS the back arrow. No extra model element is created.
-        drawQuickButtonLabel(g, "←", 5.05, 6.05, 5.25, 6.25, 22,
-                new Color(238, 248, 240));
+        // Draw the back button as a circle; the square Blockbench plane is omitted.
+        int left = px(5.25), right = px(6.25);
+        int top = py(6.05), bottom = py(5.05);
+        int diameter = Math.min(right - left, bottom - top) - 5;
+        int circleX = left + (right - left - diameter) / 2;
+        int circleY = top + (bottom - top - diameter) / 2;
+        g.setColor(new Color(17, 26, 21, 248));
+        g.fillOval(circleX, circleY, diameter, diameter);
+        g.setColor(new Color(116, 139, 124, 220));
+        g.setStroke(new BasicStroke(1.6f));
+        g.drawOval(circleX, circleY, diameter, diameter);
+        g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 22));
+        String arrow = "←";
+        int arrowX = circleX + (diameter - g.getFontMetrics().stringWidth(arrow)) / 2;
+        int arrowY = circleY + (diameter + g.getFontMetrics().getAscent()
+                - g.getFontMetrics().getDescent()) / 2;
+        drawReadableText(g, arrow, arrowX, arrowY, new Color(240, 247, 242));
     }
-
     private static void handleQuickMenuClick(int tx, int ty, SpotifyClient client) {
         if (!insideQuickMenuSurface(tx, ty)) {
             closeQuickMenu();
@@ -2935,8 +2980,10 @@ public final class WorldPanel {
             return;
         }
 
-        double pointerPlaneX = quickMenuOpen ? QUICK_MODEL_OVERLAY_X : MODEL_OVERLAY_X;
-        double pointerCenterY = quickMenuOpen ? QUICK_CENTER_Y : MODEL_CENTER_Y;
+        double pointerPlaneX = quickMenuOpen
+                ? QUICK_MODEL_OVERLAY_X + quickMenuAnimationOffset() : MODEL_OVERLAY_X;
+        double pointerCenterY = quickMenuOpen
+                ? QUICK_CENTER_Y + quickMenuVerticalOffset : MODEL_CENTER_Y;
         double pointerCenterZ = quickMenuOpen ? QUICK_CENTER_Z : 0.0;
         double pointerWidth = quickMenuOpen ? QUICK_WIDTH : MODEL_WIDTH;
         double pointerHeight = quickMenuOpen ? QUICK_HEIGHT : MODEL_HEIGHT;
@@ -2967,7 +3014,8 @@ public final class WorldPanel {
                 ? px(QUICK_MIN_Z + uv[0] * (QUICK_MAX_Z - QUICK_MIN_Z))
                 : (int) Math.round(uv[0] * UI_W);
         int ty = quickMenuOpen
-                ? py(QUICK_MIN_Y + (1.0 - uv[1]) * (QUICK_MAX_Y - QUICK_MIN_Y))
+                ? py(QUICK_MIN_Y + quickMenuVerticalOffset
+                    + (1.0 - uv[1]) * (QUICK_MAX_Y - QUICK_MIN_Y))
                 : (int) Math.round(uv[1] * UI_H);
         SpotifyClient client = SpotifyPanelMod.spotify;
 
@@ -3009,7 +3057,10 @@ public final class WorldPanel {
                 int itemIndex = (int) Math.floor((ty - (py(SEARCH_RESULTS_TOP) + 59))
                         / (double) SEARCH_RESULT_ROW_HEIGHT + hitTrackScroll);
                 if (itemIndex >= 0 && itemIndex < searchResults.size()) {
-                    openQuickActions(searchResults.get(itemIndex), null);
+                    double rowCenter = py(SEARCH_RESULTS_TOP) + 59
+                            + ((itemIndex - hitTrackScroll) + 0.5) * SEARCH_RESULT_ROW_HEIGHT;
+                    double anchorModelY = 14.0 - rowCenter / UI_H * 14.0;
+                    openQuickActions(searchResults.get(itemIndex), null, anchorModelY);
                 }
             } else if (!searchMode() && selected != null && items != null
                     && tx >= px(-9.3) && tx <= px(5.1)
@@ -3017,7 +3068,9 @@ public final class WorldPanel {
                 double hitTrackScroll = Double.isFinite(paintedTrackScroll) ? paintedTrackScroll : trackScrollVisual;
                 int itemIndex = (int) Math.floor((ty - (py(9.2) + 43)) / 42.0 + hitTrackScroll);
                 if (itemIndex >= 0 && itemIndex < items.size()) {
-                    openQuickActions(items.get(itemIndex), selected);
+                    double rowCenter = py(9.2) + 43 + ((itemIndex - hitTrackScroll) + 0.5) * 42.0;
+                    double anchorModelY = 14.0 - rowCenter / UI_H * 14.0;
+                    openQuickActions(items.get(itemIndex), selected, anchorModelY);
                 }
             }
             wasLeftDown = down;
