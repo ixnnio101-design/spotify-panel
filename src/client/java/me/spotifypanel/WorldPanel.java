@@ -705,7 +705,7 @@ public final class WorldPanel {
         for (int i = 0; i < visibleLibraryIcons; i++) {
             double top = 11.5 - (i - iconFraction) * 1.2;
             ModelPart iconPart = new ModelPart("playlist_icon_" + i,
-                    -0.2, top - 0.9, -10.7,
+                    -0.2, top - 0.9, -10.5,
                     -0.2, top, -9.7,
                     iconColors[0], iconColors[1]);
             drawModelPart(material, matrix, cx, centerY, cz, wx, wz, nx, nz, iconPart);
@@ -927,9 +927,9 @@ public final class WorldPanel {
         }
         // 1 = library sidebar, 2 = track table, 3 = other panel areas.
         scrollArea = 3;
-        if (tx >= px(-10.8) && tx <= px(-9.6) && ty >= py(12.7) && ty <= py(2.4)) scrollArea = 1;
-        else if (tx >= px(-9.4) && tx <= px(5.2)
-                && ty >= py(searchMode() ? SEARCH_RESULTS_TOP : 9.2) && ty <= py(2.4)) scrollArea = 2;
+        if (tx >= px(-10.6) && tx <= px(-9.6) && ty >= py(12.6) && ty <= py(2.5)) scrollArea = 1;
+        else if (tx >= px(-9.3) && tx <= px(5.1)
+                && ty >= py(searchMode() ? SEARCH_RESULTS_TOP : 9.2) && ty <= py(2.5)) scrollArea = 2;
     }
 
     private static void applyWheel(int playlistCount, int itemCount, int visibleTrackRows) {
@@ -1524,55 +1524,55 @@ public final class WorldPanel {
     }
 
     private static UiRect sidebarRect() {
-        int x0 = px(-10.8), x1 = px(-9.6), y0 = py(12.7), y1 = py(2.4);
+        int x0 = px(-10.6), x1 = px(-9.6), y0 = py(12.6), y1 = py(2.5);
         return new UiRect(x0, y0, x1 - x0, y1 - y0);
     }
 
     private static UiRect searchBarRect() {
-        int x0 = px(-3.85), x1 = px(3.85), y0 = py(13.78), y1 = py(12.92);
+        int x0 = px(-3.9), x1 = px(3.9), y0 = py(13.8), y1 = py(12.9);
         return new UiRect(x0 - 3, y0 - 3, x1 - x0 + 6, y1 - y0 + 6);
     }
 
     private static UiRect contentRect() {
-        int x0 = px(-9.4), x1 = px(5.2), y0 = py(12.5), y1 = py(2.4);
+        int x0 = px(-9.3), x1 = px(5.1), y0 = py(12.3), y1 = py(2.5);
         return new UiRect(x0, y0, x1 - x0, y1 - y0);
     }
 
     private static UiRect trackTableRect() {
-        int x0 = px(-9.4), x1 = px(5.2), y0 = py(9.2), y1 = py(2.4);
+        int x0 = px(-9.3), x1 = px(5.1), y0 = py(9.2), y1 = py(2.5);
         return new UiRect(x0, y0, x1 - x0, y1 - y0);
     }
 
     private static UiRect trackRowsRect() {
-        int x0 = px(-9.4), x1 = px(5.2), y0 = py(9.2), y1 = py(2.4);
+        int x0 = px(-9.3), x1 = px(5.1), y0 = py(9.2), y1 = py(2.5);
         // The track painter clips rows from startY - 19 onward; its header is stationary.
         int rowsTop = y0 + 39;
         return new UiRect(x0, rowsTop, x1 - x0, y1 - rowsTop);
     }
 
     private static UiRect searchRowsRect() {
-        int x0 = px(-9.4), x1 = px(5.2), y0 = py(SEARCH_RESULTS_TOP), y1 = py(2.4);
+        int x0 = px(-9.3), x1 = px(5.1), y0 = py(SEARCH_RESULTS_TOP), y1 = py(2.5);
         // Search headings and column labels stay fixed; include the footer hint below the rows.
         int rowsTop = y0 + 54;
         return new UiRect(x0, rowsTop, x1 - x0, y1 - rowsTop);
     }
 
     private static UiRect playlistHeaderRect() {
-        int x0 = px(-9.2), x1 = px(5.0), y0 = py(12.5), y1 = py(9.2);
+        int x0 = px(-9.0), x1 = px(4.8), y0 = py(12.3), y1 = py(9.4);
         int transitionOffset = (int) Math.round((1.0 - viewTransition) * 10.0);
         return new UiRect(x0, y0 + transitionOffset - 1, x1 - x0, y1 - y0 + 2);
     }
 
     private static int nowPlayingCardX0() { return px(5.4); }
-    private static int nowPlayingCardX1() { return px(10.8); }
+    private static int nowPlayingCardX1() { return px(10.6); }
     private static int nowPlayingCoverX() {
         int size = nowPlayingCoverSize();
         return nowPlayingCardX0() + (nowPlayingCardX1() - nowPlayingCardX0() - size) / 2;
     }
-    private static int nowPlayingCoverY() { return py(12.5) + 5; }
+    private static int nowPlayingCoverY() { return py(12.3) + 5; }
     private static int nowPlayingCoverSize() {
         return Math.min(136, Math.min(nowPlayingCardX1() - nowPlayingCardX0() - 20,
-                py(7.5) - py(12.5) - 10));
+                py(7.7) - py(12.3) - 10));
     }
     private static int nowPlayingInfoTop() { return nowPlayingCoverY() + nowPlayingCoverSize(); }
     private static int nowPlayingLabelBaseline() { return nowPlayingInfoTop() + 17; }
@@ -1587,12 +1587,12 @@ public final class WorldPanel {
     }
 
     private static UiRect bottomCoverRect() {
-        int leftCover = px(-10.4), leftY = py(2.3) + 12;
+        int leftCover = px(-10.4), leftY = py(2.2) + 12;
         return new UiRect(leftCover - 1, leftY - 1, 52, 52);
     }
 
     private static UiRect nowPlayingRect() {
-        int x0 = px(5.4), x1 = px(10.8), y0 = py(12.7), y1 = py(2.4);
+        int x0 = px(5.4), x1 = px(10.6), y0 = py(12.6), y1 = py(2.5);
         return new UiRect(x0, y0, x1 - x0, y1 - y0);
     }
 
@@ -1605,25 +1605,25 @@ public final class WorldPanel {
     private static UiRect nowPlayingLyricsRect() {
         int x0 = nowPlayingCardX0() + 6, x1 = nowPlayingCardX1() - 6;
         int top = nowPlayingStatusRect().bottom() + 4;
-        int bottom = py(2.4) - 4;
+        int bottom = py(2.5) - 4;
         return new UiRect(x0, top, x1 - x0, Math.max(1, bottom - top));
     }
 
     private static UiRect bottomMetadataRect() {
         int left = px(-10.4) - 4;
         int center = (px(-3.0) + px(3.0)) / 2;
-        int y0 = py(2.3) + 4, y1 = py(0.2) - 3;
+        int y0 = py(2.2) + 4, y1 = py(0.3) - 3;
         return new UiRect(left, y0, center - 70 - left, y1 - y0);
     }
 
     private static UiRect bottomPlayButtonRect() {
         int center = (px(-3.0) + px(3.0)) / 2;
-        int y = py(2.3) + 26;
+        int y = py(2.2) + 26;
         return new UiRect(center - 17, y - 17, 34, 34);
     }
 
     private static UiRect bottomProgressRect() {
-        int barX = px(-3.0), barRight = px(3.0), barY = py(0.2) - 12;
+        int barX = px(-3.0), barRight = px(3.0), barY = py(0.3) - 12;
         return new UiRect(barX - 38, barY - 19, barRight - barX + 43, 29);
     }
 
@@ -1702,8 +1702,8 @@ public final class WorldPanel {
     private static void paintSearchBar(Graphics2D g) {
         // The new model adds a dedicated centered "search" element inside
         // the full-width search_corpus. Keep the editable overlay inside that housing.
-        int x0 = px(-3.85), x1 = px(3.85);
-        int y0 = py(13.78), y1 = py(12.92);
+        int x0 = px(-3.9), x1 = px(3.9);
+        int y0 = py(13.8), y1 = py(12.9);
         g.setColor(new Color(5, 10, 7, 248));
         g.fillRect(x0, y0, x1 - x0, y1 - y0);
         paintPixelFrame(g, x0, y0, x1 - x0, y1 - y0,
@@ -1737,7 +1737,7 @@ public final class WorldPanel {
     }
 
     private static void paintSearchResults(Graphics2D g, SpotifyClient.Snapshot snapshot) {
-        int x0 = px(-9.4), x1 = px(5.2), y0 = py(SEARCH_RESULTS_TOP), y1 = py(2.4);
+        int x0 = px(-9.3), x1 = px(5.1), y0 = py(SEARCH_RESULTS_TOP), y1 = py(2.5);
         g.setColor(new Color(7, 12, 9, 250));
         g.fillRect(x0, y0, x1 - x0, y1 - y0);
         g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 16));
@@ -1844,7 +1844,7 @@ public final class WorldPanel {
     }
 
     private static void paintSidebar(Graphics2D g, List<SpotifyClient.LibraryEntry> libraryEntries, SpotifyClient.LibraryEntry selected) {
-        int left = px(-10.8), right = px(-9.6), top = py(12.7), bottom = py(2.4);
+        int left = px(-10.6), right = px(-9.6), top = py(12.6), bottom = py(2.5);
         g.setColor(new Color(5, 9, 7, 250));
         g.fillRect(left, top, right - left, bottom - top);
         paintPixelFrame(g, left, top, right - left, bottom - top, new Color(30, 215, 96, 175), 2, 7);
@@ -1899,7 +1899,7 @@ public final class WorldPanel {
     }
 
     private static void paintPlaylistHeader(Graphics2D g, SpotifyClient.LibraryEntry selected, List<SpotifyClient.Item> items) {
-        int x0 = px(-9.2), x1 = px(5.0), y0 = py(12.5), y1 = py(9.2);
+        int x0 = px(-9.0), x1 = px(4.8), y0 = py(12.3), y1 = py(9.4);
         int accentRgb = selected == null ? 0xFF52635B
                 : SpotifyPanelMod.spotify.coverAccentColor(selected.coverUrl());
         Color[] headerColors = headerGradient(accentRgb);
@@ -1976,7 +1976,7 @@ public final class WorldPanel {
 
     private static void paintTrackTable(Graphics2D g, SpotifyClient.Snapshot snapshot,
                                         List<SpotifyClient.Item> items, SpotifyClient.LibraryEntry selected) {
-        int x0 = px(-9.4), x1 = px(5.2), y0 = py(9.2), y1 = py(2.4);
+        int x0 = px(-9.3), x1 = px(5.1), y0 = py(9.2), y1 = py(2.5);
         g.setColor(new Color(8, 12, 9, 250));
         g.fillRect(x0, y0, x1 - x0, y1 - y0);
         g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 13));
@@ -2089,7 +2089,7 @@ public final class WorldPanel {
 
     private static void paintNowPlaying(Graphics2D g, SpotifyClient.Snapshot s) {
         int x0 = nowPlayingCardX0(), x1 = nowPlayingCardX1();
-        int y0 = py(12.7), y1 = py(2.4);
+        int y0 = py(12.6), y1 = py(2.5);
         g.setColor(new Color(7, 11, 8, 248));
         g.fillRect(x0, y0, x1 - x0, y1 - y0);
         paintPixelFrame(g, x0, y0, x1 - x0, y1 - y0, new Color(255, 255, 255, 25), 1, 8);
@@ -2374,13 +2374,13 @@ public final class WorldPanel {
         UiRect rect = bottomCoverRect();
         g.setColor(new Color(4, 7, 5, 250));
         g.fillRect(rect.x(), rect.y(), rect.width(), rect.height());
-        int leftCover = px(-10.4), leftY = py(2.3) + 12;
+        int leftCover = px(-10.4), leftY = py(2.2) + 12;
         int[] cover = s.track() == null ? null : SpotifyPanelMod.spotify.pixels(s.track().coverUrl(), 48);
         drawCover(g, cover, 48, leftCover, leftY, 50);
     }
 
     private static void paintBottomPlayer(Graphics2D g, SpotifyClient.Snapshot s) {
-        int x0 = px(-10.8), x1 = px(10.8), y0 = py(2.3), y1 = py(0.2);
+        int x0 = px(-10.6), x1 = px(10.6), y0 = py(2.2), y1 = py(0.3);
         g.setColor(new Color(4, 7, 5, 250));
         g.fillRect(x0, y0, x1 - x0, y1 - y0);
         paintPixelFrame(g, x0, y0, x1 - x0, y1 - y0, new Color(30, 215, 96, 125), 1, 10);
@@ -2455,7 +2455,7 @@ public final class WorldPanel {
         UiRect rect = bottomMetadataRect();
         g.setColor(new Color(4, 7, 5, 250));
         g.fillRect(rect.x(), rect.y(), rect.width(), rect.height());
-        int y0 = py(2.3), leftCover = px(-10.4), leftY = y0 + 12;
+        int y0 = py(2.2), leftCover = px(-10.4), leftY = y0 + 12;
         int[] cover = s.track() == null ? null : SpotifyPanelMod.spotify.pixels(s.track().coverUrl(), 48);
         drawCover(g, cover, 48, leftCover, leftY, 50);
         int center = (px(-3.0) + px(3.0)) / 2;
@@ -2474,7 +2474,7 @@ public final class WorldPanel {
         g.setColor(new Color(4, 7, 5, 250));
         g.fillRect(rect.x(), rect.y(), rect.width(), rect.height());
         int center = (px(-3.0) + px(3.0)) / 2;
-        int controlCenterY = py(2.3) + 26;
+        int controlCenterY = py(2.2) + 26;
         g.setColor(new Color(30, 215, 96));
         fillPixelButton(g, center - 13, controlCenterY - 13, 26, 26);
         g.setColor(new Color(4, 16, 8));
@@ -2495,7 +2495,7 @@ public final class WorldPanel {
         long visualProgress = progressVisualInitialized ? Math.round(displayedProgressMs) : s.currentProgress();
         long progress = duration == 0 ? 0 : Math.max(0, Math.min(duration, visualProgress));
         double fraction = duration == 0 ? 0 : progress / (double) duration;
-        int barX = px(-3.0), barRight = px(3.0), barY = py(0.2) - 12;
+        int barX = px(-3.0), barRight = px(3.0), barY = py(0.3) - 12;
         g.setColor(new Color(103, 122, 109, 170));
         g.fillRect(barX, barY, barRight - barX, 4);
         g.setColor(new Color(30, 215, 96));
@@ -2735,8 +2735,8 @@ public final class WorldPanel {
                 ? "ВЫБЕРИ ПЛЕЙЛИСТ"
                 : safe(quickMenuItem.title(), "ДЕЙСТВИЯ С ТРЕКОМ");
         g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 10));
-        String visibleHeading = fit(g, heading, px(5.0) - px(-0.2));
-        int headingX = px(-0.2) + Math.max(2, (px(5.0) - px(-0.2)
+        String visibleHeading = fit(g, heading, px(4.8) - px(-0.2));
+        int headingX = px(-0.2) + Math.max(2, (px(4.8) - px(-0.2)
                 - g.getFontMetrics().stringWidth(visibleHeading)) / 2);
         drawReadableText(g, visibleHeading, headingX, py(8.43), new Color(228, 244, 233));
 
@@ -2747,7 +2747,7 @@ public final class WorldPanel {
             quickMenuPage = Math.max(0, Math.min(quickMenuPage, pageCount - 1));
             String pageLabel = (quickMenuPage + 1) + "/" + pageCount;
             g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 9));
-            drawUiText(g, pageLabel, px(5.2), py(5.55), new Color(177, 218, 188));
+            drawUiText(g, pageLabel, px(5.1), py(5.55), new Color(177, 218, 188));
 
             double[][] rows = {
                     {7.25, 8.35}, {5.75, 6.85}, {4.25, 5.35}, {2.75, 3.85}
@@ -2971,7 +2971,7 @@ public final class WorldPanel {
                 : (int) Math.round(uv[1] * UI_H);
         SpotifyClient client = SpotifyPanelMod.spotify;
 
-        int bottomTop = py(2.3), bottomBottom = py(0.2);
+        int bottomTop = py(2.2), bottomBottom = py(0.3);
         int progressX0 = px(-3.0), progressX1 = px(3.0), progressY = bottomBottom - 12;
         int volumeX0 = volumeSliderX0(), volumeX1 = volumeSliderX1(), volumeY = volumeSliderY();
 
@@ -3003,8 +3003,8 @@ public final class WorldPanel {
 
         // Right-click is reserved for opening the context menu on a track row.
         if (rightClicked) {
-            if (searchMode() && tx >= px(-9.4) && tx <= px(5.2)
-                    && ty >= py(SEARCH_RESULTS_TOP) + 59 && ty <= py(2.4)) {
+            if (searchMode() && tx >= px(-9.3) && tx <= px(5.1)
+                    && ty >= py(SEARCH_RESULTS_TOP) + 59 && ty <= py(2.5)) {
                 double hitTrackScroll = Double.isFinite(paintedTrackScroll) ? paintedTrackScroll : trackScrollVisual;
                 int itemIndex = (int) Math.floor((ty - (py(SEARCH_RESULTS_TOP) + 59))
                         / (double) SEARCH_RESULT_ROW_HEIGHT + hitTrackScroll);
@@ -3012,8 +3012,8 @@ public final class WorldPanel {
                     openQuickActions(searchResults.get(itemIndex), null);
                 }
             } else if (!searchMode() && selected != null && items != null
-                    && tx >= px(-9.4) && tx <= px(5.2)
-                    && ty >= py(9.2) + 43 && ty <= py(2.4)) {
+                    && tx >= px(-9.3) && tx <= px(5.1)
+                    && ty >= py(9.2) + 43 && ty <= py(2.5)) {
                 double hitTrackScroll = Double.isFinite(paintedTrackScroll) ? paintedTrackScroll : trackScrollVisual;
                 int itemIndex = (int) Math.floor((ty - (py(9.2) + 43)) / 42.0 + hitTrackScroll);
                 if (itemIndex >= 0 && itemIndex < items.size()) {
@@ -3056,7 +3056,7 @@ public final class WorldPanel {
         }
 
         // The new dedicated Blockbench search element defines the centered input housing.
-        if (tx >= px(-4.0) && tx <= px(4.0) && ty >= py(13.9) && ty <= py(12.85)) {
+        if (tx >= px(-3.9) && tx <= px(3.9) && ty >= py(13.7) && ty <= py(13.0)) {
             // Text entry still belongs to the chat-based search workflow. In crosshair
             // mode this housing is intentionally not focusable, so gameplay keys remain safe.
             if (chatOpen) {
@@ -3068,8 +3068,8 @@ public final class WorldPanel {
         }
         searchFocused = false;
 
-        if (tx >= px(-10.8) && tx <= px(-9.6) && ty >= py(12.7) + 45 && ty <= py(2.4)) {
-            double relativeSlot = (ty - (py(12.7) + 53)) / 46.0;
+        if (tx >= px(-10.6) && tx <= px(-9.6) && ty >= py(12.6) + 45 && ty <= py(2.5)) {
+            double relativeSlot = (ty - (py(12.6) + 53)) / 46.0;
             int visibleSlot = Math.max(0, (int) Math.floor(relativeSlot));
             // Hit-test against the scroll offset that was actually painted. The animation
             // state may advance between texture uploads; using it here could select the
@@ -3094,8 +3094,8 @@ public final class WorldPanel {
         }
 
         // Search results occupy the central track area while a query is present.
-        if (searchMode() && tx >= px(-9.4) && tx <= px(5.2)
-                && ty >= py(SEARCH_RESULTS_TOP) + 59 && ty <= py(2.4)) {
+        if (searchMode() && tx >= px(-9.3) && tx <= px(5.1)
+                && ty >= py(SEARCH_RESULTS_TOP) + 59 && ty <= py(2.5)) {
             // The texture can be one frame behind the live easing value. Resolve clicks
             // against the exact scroll position used by the last row paint, not the newer
             // animation target, otherwise a fast wheel scroll can launch an adjacent track.
@@ -3104,7 +3104,7 @@ public final class WorldPanel {
                     / (double) SEARCH_RESULT_ROW_HEIGHT + hitTrackScroll);
             if (itemIndex >= 0 && itemIndex < searchResults.size()) {
                 SpotifyClient.Item item = searchResults.get(itemIndex);
-                int contentX0 = px(-9.4), contentX1 = px(5.2);
+                int contentX0 = px(-9.3), contentX1 = px(5.1);
                 int artistLeft = contentX0 + 290, artistRight = (contentX1 - 62) - 14;
                 if (tx >= artistLeft && tx <= artistRight && openArtistPage(item)) {
                     wasLeftDown = down;
@@ -3117,8 +3117,8 @@ public final class WorldPanel {
         }
 
         // Content rows inside the selected library section.
-        if (!searchMode() && selected != null && items != null && tx >= px(-9.4) && tx <= px(5.2)
-                && ty >= py(9.2) + 43 && ty <= py(2.4)) {
+        if (!searchMode() && selected != null && items != null && tx >= px(-9.3) && tx <= px(5.1)
+                && ty >= py(9.2) + 43 && ty <= py(2.5)) {
             // Match the row positions currently visible in the texture. trackScrollVisual
             // is updated every render tick, while the clipped texture is repainted at a
             // capped rate; using it directly can pick the wrong URI during rapid scrolling.
@@ -3126,7 +3126,7 @@ public final class WorldPanel {
             int itemIndex = (int) Math.floor((ty - (py(9.2) + 43)) / 42.0 + hitTrackScroll);
             if (itemIndex >= 0 && itemIndex < items.size()) {
                 SpotifyClient.Item item = items.get(itemIndex);
-                int contentX0 = px(-9.4), contentX1 = px(5.2);
+                int contentX0 = px(-9.3), contentX1 = px(5.1);
                 int artistLeft = contentX0 + 290, artistRight = (contentX1 - 62) - 14;
                 if (tx >= artistLeft && tx <= artistRight && openArtistPage(item)) {
                     wasLeftDown = down;
@@ -3149,7 +3149,7 @@ public final class WorldPanel {
                 return;
             }
         }
-        if (tx >= px(5.4) && ty >= py(7.3) && ty <= py(2.6)) {
+        if (tx >= px(5.4) && ty >= py(7.2) && ty <= py(2.8)) {
             client.togglePlay(SpotifyPanelMod::say);
         }
         wasLeftDown = down;
@@ -3359,7 +3359,7 @@ public final class WorldPanel {
 
     private static int volumeGroupLeft() {
         // Center the larger speaker + slider group directly below the right-hand panel.
-        int panelLeft = px(5.4), panelRight = px(10.8);
+        int panelLeft = px(5.4), panelRight = px(10.6);
         int groupWidth = 170;
         return (panelLeft + panelRight - groupWidth) / 2;
     }
@@ -3374,7 +3374,7 @@ public final class WorldPanel {
     }
 
     private static int volumeSliderY() {
-        return (py(2.3) + py(0.2)) / 2;
+        return (py(2.2) + py(0.3)) / 2;
     }
 
     private static BufferedImage loadVolumeIcon(String resource) {
