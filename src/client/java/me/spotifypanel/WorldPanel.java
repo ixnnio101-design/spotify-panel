@@ -78,7 +78,7 @@ public final class WorldPanel {
     private static final double RENDER_SCALE = 1.5;
     private static final int TEX_W = (int) Math.round(UI_W * RENDER_SCALE);
     private static final int TEX_H = (int) Math.round(UI_H * RENDER_SCALE);
-    // The updated Blockbench model spans 22 x 14 units. Keep the same world scale
+    // Main panel1.bbmodel spans 22 x 14 units. Keep the overlay mapped to those bounds
     // per model unit as the previous model so the interface does not change physical size.
     private static final double MODEL_WIDTH = 1.82 * 22.0 / 20.0;
     // Previous Y scale was 1.20 / 13.0 world units per Blockbench unit.
