@@ -89,6 +89,7 @@ public final class WorldPanel {
     private static final double MODEL_Y_SCALE = 1.20 / 13.0;
     private static final double MODEL_HEIGHT = MODEL_Y_SCALE * 14.0;
     private static final double MODEL_OVERLAY_X = -0.28;
+    private static final double QUICK_MODEL_OVERLAY_X = -1.18;
     private static final double MODEL_CENTER_Y = 7.0;
 
     // Attach the panel to the interpolated player body in every perspective.
@@ -98,7 +99,9 @@ public final class WorldPanel {
 
     private static final Identifier MATERIAL_TEXTURE_ID = Identifier.of("spotify-panel", "textures/misc/panel_material.png");
     private static final Identifier OVERLAY_TEXTURE_ID = Identifier.of("spotify-panel", "dynamic/model_overlay");
+    private static final Identifier QUICK_OVERLAY_TEXTURE_ID = Identifier.of("spotify-panel", "dynamic/quick_actions_overlay");
     private static NativeImageBackedTexture overlayTexture;
+    private static HighQualityOverlayTexture quickOverlayTexture;
     // Overlay is retained in memory and only dirty UI regions are repainted/uploaded.
     // The 3D quad still renders every world frame; this cache only controls texture work.
     private static boolean overlayInitialized;
@@ -185,6 +188,8 @@ public final class WorldPanel {
     // Reuse the supersampled backing image instead of allocating a new image per refresh.
     // Rendering happens on the client render thread, so these buffers are not shared concurrently.
     private static final BufferedImage OVERLAY_IMAGE = new BufferedImage(TEX_W, TEX_H, BufferedImage.TYPE_INT_ARGB);
+    private static final BufferedImage QUICK_OVERLAY_IMAGE = new BufferedImage(TEX_W, TEX_H, BufferedImage.TYPE_INT_ARGB);
+    private static boolean quickOverlayDirty = true;
     // Direct RGBA upload buffer avoids calling NativeImage.setColorArgb once per pixel.
     // Minecraft 1.21.11's CommandEncoder accepts a ByteBuffer for texture uploads.
     private static final ByteBuffer OVERLAY_UPLOAD_BUFFER = ByteBuffer
@@ -201,7 +206,8 @@ public final class WorldPanel {
     private static final BufferedImage VOLUME_ICON_HIGH = loadVolumeIcon(
             "/assets/spotify-panel/textures/gui/volume_speaker_high.png");
 
-    private static final List<ModelPart> MODEL_PARTS = loadBlockbenchModel();
+    private static final List<ModelPart> MODEL_PARTS = loadBlockbenchModel("panel.bbmodel");
+    private static final List<ModelPart> QUICK_MENU_MODEL_PARTS = loadBlockbenchModel("mini_panel.bbmodel");
 
     // Interaction mode captures the current world position once; only the panel's yaw
     // changes afterwards so its front remains directed toward the player.
@@ -232,6 +238,7 @@ public final class WorldPanel {
     private static volatile boolean crosshairOnPanel;
     private static double lastPanelWx, lastPanelWz, lastPanelNx, lastPanelNz;
     private static boolean wasLeftDown;
+    private static boolean wasRightDown;
     private static boolean panelWasVisible;
     private static boolean bodyYawInitialized;
     private static double smoothedBodyYaw;
@@ -277,10 +284,10 @@ public final class WorldPanel {
     private static List<SpotifyClient.Item> searchResults = List.of();
     private static long searchGeneration;
     private static long searchDebounceAtMs;
-    // Left-clicking a row opens an in-world context menu rendered on the existing panel surface.
+    // Right-clicking a track opens the separate Blockbench mini-panel.
     private static final int QUICK_MENU_ROOT = 0, QUICK_MENU_PLAYLISTS = 1;
-    private static final int QUICK_PLAY = 0, QUICK_TOGGLE_LIKE = 1, QUICK_QUEUE = 2,
-            QUICK_ADD_TO_PLAYLIST = 3, QUICK_OPEN_ALBUM = 4, QUICK_OPEN_ARTIST = 5, QUICK_CLOSE = 6;
+    private static final int QUICK_TOGGLE_LIKE = 0, QUICK_QUEUE = 1,
+            QUICK_ADD_TO_PLAYLIST = 2, QUICK_OPEN_ALBUM = 3, QUICK_BACK = 4;
     private static boolean quickMenuOpen;
     private static int quickMenuView = QUICK_MENU_ROOT;
     private static int quickMenuPage;
@@ -373,9 +380,9 @@ public final class WorldPanel {
         return interactionMode && crosshairOnPanel && mc.currentScreen == null;
     }
 
-    private static List<ModelPart> loadBlockbenchModel() {
+    private static List<ModelPart> loadBlockbenchModel(String modelFile) {
         List<ModelPart> parts = new ArrayList<>();
-        String resource = "/assets/spotify-panel/models/panel.bbmodel";
+        String resource = "/assets/spotify-panel/models/" + modelFile;
         try (InputStream in = WorldPanel.class.getResourceAsStream(resource)) {
             if (in == null) throw new IllegalStateException("Missing bundled Blockbench model: " + resource);
             JsonObject root = JsonParser.parseReader(new InputStreamReader(in, StandardCharsets.UTF_8)).getAsJsonObject();
@@ -420,6 +427,12 @@ public final class WorldPanel {
             case "reduction_of_sound_amplification" -> new int[]{0xFF17231B, 0xFF3D6047};
             case "search_corpus" -> new int[]{0xFF080C09, 0xFF26332B};
             case "search" -> new int[]{0xFF1B2B21, 0xFF54765E};
+            case "button" -> new int[]{0xFF0C120E, 0xFF2C3B31};
+            case "button_like" -> new int[]{0xFF173B25, 0xFF1ED760};
+            case "button_queue" -> new int[]{0xFF17231B, 0xFF46604D};
+            case "button_playlist" -> new int[]{0xFF17231B, 0xFF46604D};
+            case "button_album" -> new int[]{0xFF17231B, 0xFF46604D};
+            case "button_close" -> new int[]{0xFF1B3A27, 0xFF1ED760};
             default -> new int[]{0xFF172019, 0xFF344238};
         };
     }
@@ -661,6 +674,7 @@ public final class WorldPanel {
 
         ensureOverlayTexture(mc);
         refreshOverlayIncrementally(snapshot, libraryEntries, selected, items, panelJustOpened, now);
+        refreshQuickOverlayTexture();
 
         matrices.push();
         matrices.translate(-cameraPos.x, -cameraPos.y, -cameraPos.z);
@@ -691,8 +705,16 @@ public final class WorldPanel {
             drawModelPart(material, matrix, cx, centerY, cz, wx, wz, nx, nz, iconPart);
         }
 
+        // The quick-action controls are independent physical planes in front of the main panel.
+        if (quickMenuOpen) {
+            for (ModelPart part : QUICK_MENU_MODEL_PARTS) {
+                drawModelPart(material, matrix, cx, centerY, cz, wx, wz, nx, nz, part);
+            }
+        }
+
         // A transparent live-information layer is mapped to the model's front surface, not screen coordinates.
         drawOverlay(context, matrix, cx, centerY, cz, wx, wz, nx, nz);
+        if (quickMenuOpen) drawQuickOverlay(context, matrix, cx, centerY, cz, wx, wz, nx, nz);
         matrices.pop();
 
         handleMouse(mc, cameraPos, cx, centerY, cz, wx, wz, nx, nz, libraryEntries, selected, items);
@@ -865,10 +887,6 @@ public final class WorldPanel {
     private static void updateScrollArea(MinecraftClient mc, Vec3d cameraPos,
                                          double cx, double cy, double cz, double wx, double wz, double nx, double nz) {
         scrollArea = 0;
-        if (quickMenuOpen) {
-            wheelDelta = 0;
-            return;
-        }
         boolean chatOpen = mc.currentScreen instanceof ChatScreen;
         boolean crosshairInput = interactionMode && mc.currentScreen == null;
         if (!chatOpen && !crosshairInput) {
@@ -883,11 +901,16 @@ public final class WorldPanel {
                 : mc.mouse.getY() * sh / (double) mc.getWindow().getHeight();
         Vec3d ray = mouseRay(mc, mx, my, sw, sh);
         if (ray == null) return;
-        Vec3d faceCenter = modelPoint(MODEL_OVERLAY_X, MODEL_CENTER_Y, 0, cx, cy, cz, wx, wz, nx, nz);
+        double planeX = quickMenuOpen ? QUICK_MODEL_OVERLAY_X : MODEL_OVERLAY_X;
+        Vec3d faceCenter = modelPoint(planeX, MODEL_CENTER_Y, 0, cx, cy, cz, wx, wz, nx, nz);
         double[] uv = intersectUv(cameraPos, ray, faceCenter, wx, wz, nx, nz, MODEL_WIDTH, MODEL_HEIGHT);
         if (uv == null) return;
         int tx = (int) (uv[0] * UI_W);
         int ty = (int) (uv[1] * UI_H);
+        if (quickMenuOpen) {
+            if (insideQuickMenuSurface(tx, ty)) scrollArea = 4;
+            return;
+        }
         // 1 = library sidebar, 2 = track table, 3 = other panel areas.
         scrollArea = 3;
         if (tx >= px(-10.8) && tx <= px(-9.6) && ty >= py(12.7) && ty <= py(2.4)) scrollArea = 1;
@@ -899,7 +922,14 @@ public final class WorldPanel {
         // Unmodified wheel only scrolls the library and selected content list.
         while (Math.abs(wheelDelta) >= 1.0) {
             int direction = wheelDelta > 0 ? -1 : 1;
-            if (scrollArea == 1) sideScroll = Math.max(0, Math.min(Math.max(0, playlistCount - 7), sideScroll + direction));
+            if (scrollArea == 4 && quickMenuOpen && quickMenuView == QUICK_MENU_PLAYLISTS) {
+                int pageCount = Math.max(1, (quickMenuPlaylists().size() + 3) / 4);
+                int nextPage = Math.max(0, Math.min(pageCount - 1, quickMenuPage + direction));
+                if (nextPage != quickMenuPage) {
+                    quickMenuPage = nextPage;
+                    invalidateQuickMenuTexture();
+                }
+            } else if (scrollArea == 1) sideScroll = Math.max(0, Math.min(Math.max(0, playlistCount - 7), sideScroll + direction));
             else if (scrollArea == 2) trackScroll = Math.max(0, Math.min(Math.max(0, itemCount - visibleTrackRows), trackScroll + direction));
             wheelDelta -= Math.signum(wheelDelta);
         }
@@ -1025,10 +1055,33 @@ public final class WorldPanel {
     }
 
     private static void ensureOverlayTexture(MinecraftClient mc) {
-        if (overlayTexture != null) return;
-        overlayTexture = new HighQualityOverlayTexture(TEX_W, TEX_H);
-        mc.getTextureManager().registerTexture(OVERLAY_TEXTURE_ID, overlayTexture);
-        overlayInitialized = false;
+        if (overlayTexture == null) {
+            overlayTexture = new HighQualityOverlayTexture(TEX_W, TEX_H);
+            mc.getTextureManager().registerTexture(OVERLAY_TEXTURE_ID, overlayTexture);
+            overlayInitialized = false;
+        }
+        if (quickOverlayTexture == null) {
+            quickOverlayTexture = new HighQualityOverlayTexture(TEX_W, TEX_H);
+            mc.getTextureManager().registerTexture(QUICK_OVERLAY_TEXTURE_ID, quickOverlayTexture);
+            quickOverlayDirty = true;
+        }
+    }
+
+    private static void refreshQuickOverlayTexture() {
+        if (!quickMenuOpen || quickOverlayTexture == null || !quickOverlayDirty
+                || quickOverlayTexture.getGlTexture() == null) return;
+
+        Graphics2D g = QUICK_OVERLAY_IMAGE.createGraphics();
+        g.setComposite(java.awt.AlphaComposite.Clear);
+        g.fillRect(0, 0, TEX_W, TEX_H);
+        g.setComposite(java.awt.AlphaComposite.SrcOver);
+        g.scale(RENDER_SCALE, RENDER_SCALE);
+        prepare(g);
+        paintQuickActions(g);
+        g.dispose();
+
+        upload(quickOverlayTexture, QUICK_OVERLAY_IMAGE);
+        quickOverlayDirty = false;
     }
 
     private static void upload(NativeImageBackedTexture texture, BufferedImage image) {
@@ -1067,10 +1120,6 @@ public final class WorldPanel {
                                                      SpotifyClient.LibraryEntry selected,
                                                      List<SpotifyClient.Item> items,
                                                      boolean panelJustOpened, long now) {
-        // The modal menu is part of the same dynamic texture. Freeze the background while
-        // it is open so ordinary partial repaints cannot erase the menu or draw over it.
-        if (quickMenuOpen && overlayInitialized) return;
-
         String selectedKey = selected == null ? "" : selected.key();
         String trackUri = snapshot.track() == null ? "" : safe(snapshot.track().uri(), "");
         String trackTitle = snapshot.track() == null ? titleForInactive(snapshot)
@@ -1631,7 +1680,6 @@ public final class WorldPanel {
         }
         paintNowPlaying(g, s);
         paintBottomPlayer(g, s);
-        if (quickMenuOpen) paintQuickActions(g);
 
         g.dispose();
         return image;
@@ -2541,6 +2589,20 @@ public final class WorldPanel {
         overlayVertex(vc, matrix, p3, 0, 0);
     }
 
+    private static void drawQuickOverlay(WorldRenderContext context, Matrix4f matrix,
+                                          double cx, double cy, double cz, double wx, double wz, double nx, double nz) {
+        if (quickOverlayTexture == null) return;
+        VertexConsumer vc = context.consumers().getBuffer(RenderLayers.entityCutoutNoCull(QUICK_OVERLAY_TEXTURE_ID));
+        Vec3d p0 = modelPoint(QUICK_MODEL_OVERLAY_X, 0, -11, cx, cy, cz, wx, wz, nx, nz);
+        Vec3d p1 = modelPoint(QUICK_MODEL_OVERLAY_X, 0, 11, cx, cy, cz, wx, wz, nx, nz);
+        Vec3d p2 = modelPoint(QUICK_MODEL_OVERLAY_X, 14.0, 11, cx, cy, cz, wx, wz, nx, nz);
+        Vec3d p3 = modelPoint(QUICK_MODEL_OVERLAY_X, 14.0, -11, cx, cy, cz, wx, wz, nx, nz);
+        overlayVertex(vc, matrix, p0, 0, 1);
+        overlayVertex(vc, matrix, p1, 1, 1);
+        overlayVertex(vc, matrix, p2, 1, 0);
+        overlayVertex(vc, matrix, p3, 0, 0);
+    }
+
     private static void overlayVertex(VertexConsumer vc, Matrix4f matrix, Vec3d p,
                                       float u, float v) {
         vc.vertex(matrix, (float) p.x, (float) p.y, (float) p.z)
@@ -2553,14 +2615,30 @@ public final class WorldPanel {
     }
 
 
-    private static UiRect quickMenuRect() {
-        int x = px(-6.3);
-        int y = py(10.4);
-        return new UiRect(x, y, px(5.5) - x, 330);
+    private static boolean insideModelButton(int tx, int ty, double minY, double maxY,
+                                              double minZ, double maxZ) {
+        int left = px(minZ), right = px(maxZ);
+        int top = py(maxY), bottom = py(minY);
+        return tx >= left && tx <= right && ty >= top && ty <= bottom;
+    }
+
+    private static boolean insideQuickMenuSurface(int tx, int ty) {
+        return insideModelButton(tx, ty, 2.5, 8.6, -0.3, 5.1)
+                || insideModelButton(tx, ty, 5.05, 6.05, 5.25, 6.25);
+    }
+
+    private static int quickMenuButtonAt(int tx, int ty) {
+        // button_close is the arrow/back button in the supplied model.
+        if (insideModelButton(tx, ty, 5.05, 6.05, 5.25, 6.25)) return QUICK_BACK;
+        if (insideModelButton(tx, ty, 7.25, 8.35, -0.05, 4.85)) return QUICK_TOGGLE_LIKE;
+        if (insideModelButton(tx, ty, 5.75, 6.85, -0.05, 4.85)) return QUICK_QUEUE;
+        if (insideModelButton(tx, ty, 4.25, 5.35, -0.05, 4.85)) return QUICK_ADD_TO_PLAYLIST;
+        if (insideModelButton(tx, ty, 2.75, 3.85, -0.05, 4.85)) return QUICK_OPEN_ALBUM;
+        return -1;
     }
 
     private static void invalidateQuickMenuTexture() {
-        overlayInitialized = false;
+        quickOverlayDirty = true;
     }
 
     private static void openQuickActions(SpotifyClient.Item item, SpotifyClient.LibraryEntry source) {
@@ -2596,31 +2674,14 @@ public final class WorldPanel {
         return "";
     }
 
-    private static List<Integer> quickMenuActionIds() {
-        List<Integer> actions = new ArrayList<>();
-        actions.add(QUICK_PLAY);
-        if (isQuickTrack(quickMenuItem)) {
-            actions.add(QUICK_TOGGLE_LIKE);
-            actions.add(QUICK_QUEUE);
-            actions.add(QUICK_ADD_TO_PLAYLIST);
-        }
-        if (!quickAlbumUri(quickMenuItem, quickMenuSource).isEmpty()) actions.add(QUICK_OPEN_ALBUM);
-        if (quickMenuItem != null && quickMenuItem.artistUri() != null
-                && quickMenuItem.artistUri().startsWith("spotify:artist:")) actions.add(QUICK_OPEN_ARTIST);
-        actions.add(QUICK_CLOSE);
-        return actions;
-    }
-
     private static String quickMenuActionLabel(int action) {
         return switch (action) {
-            case QUICK_PLAY -> "▶  Воспроизвести";
             case QUICK_TOGGLE_LIKE -> SpotifyPanelMod.spotify.isTrackLiked(quickMenuItem)
-                    ? "♥  Убрать из любимых" : "♡  Добавить в любимые";
-            case QUICK_QUEUE -> "＋  Добавить в очередь";
-            case QUICK_ADD_TO_PLAYLIST -> "≡  Добавить в плейлист…";
-            case QUICK_OPEN_ALBUM -> "▣  Открыть альбом";
-            case QUICK_OPEN_ARTIST -> "♪  Открыть исполнителя";
-            default -> "×  Закрыть меню";
+                    ? "♥ Убрать из избранного" : "♡ Добавить в избранное";
+            case QUICK_QUEUE -> "Добавить в очередь";
+            case QUICK_ADD_TO_PLAYLIST -> "Добавить в плейлист";
+            case QUICK_OPEN_ALBUM -> "Открыть альбом";
+            default -> "";
         };
     }
 
@@ -2632,155 +2693,125 @@ public final class WorldPanel {
         return available;
     }
 
+    private static void drawQuickButtonLabel(Graphics2D g, String label,
+                                             double minY, double maxY, double minZ, double maxZ,
+                                             int fontSize, Color color) {
+        int left = px(minZ), right = px(maxZ);
+        int top = py(maxY), bottom = py(minY);
+        g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, fontSize));
+        String visible = fit(g, label, Math.max(20, right - left - 14));
+        int baseline = (top + bottom) / 2
+                + (g.getFontMetrics().getAscent() - g.getFontMetrics().getDescent()) / 2;
+        int x = left + Math.max(4, (right - left - g.getFontMetrics().stringWidth(visible)) / 2);
+        drawReadableText(g, visible, x, baseline, color);
+    }
+
+    /** Paint only labels/icons over the real button geometry; no flat card is drawn. */
     private static void paintQuickActions(Graphics2D g) {
         if (quickMenuItem == null) return;
-        UiRect rect = quickMenuRect();
-        int x = rect.x(), y = rect.y(), w = rect.width(), h = rect.height();
-
-        // Dim only the projected panel, then draw a clear, compact modal card over its rows.
-        g.setColor(new Color(0, 0, 0, 128));
-        g.fillRect(0, 0, UI_W, UI_H);
-        g.setColor(new Color(7, 12, 9, 252));
-        g.fillRect(x, y, w, h);
-        fillSteppedGradient(g, x + 2, y + 2, w - 4, 58,
-                new Color(24, 53, 35, 250), new Color(10, 25, 16, 250), 5);
-        paintPixelFrame(g, x, y, w, h, new Color(30, 215, 96, 235), 2, 9);
-        g.setColor(new Color(255, 255, 255, 34));
-        g.drawLine(x + 12, y + 62, x + w - 12, y + 62);
-
-        g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 13));
-        g.setColor(new Color(30, 235, 105));
-        drawUiText(g, quickMenuView == QUICK_MENU_PLAYLISTS ? "ДОБАВЛЕНИЕ В ПЛЕЙЛИСТ" : "ДЕЙСТВИЯ С ЭЛЕМЕНТОМ",
-                x + 16, y + 21, g.getColor());
-        g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 18));
-        g.setColor(Color.WHITE);
-        drawReadableText(g, fit(g, safe(quickMenuItem.title(), "Без названия"), w - 66),
-                x + 16, y + 44, Color.WHITE);
-        g.setFont(new Font(Font.SANS_SERIF, Font.PLAIN, 13));
-        drawReadableText(g, fit(g, safe(quickMenuItem.artists(), ""), w - 66),
-                x + 16, y + 59, new Color(190, 210, 196));
-
-        int rowTop = y + 76;
+        Color text = new Color(245, 250, 246);
         if (quickMenuView == QUICK_MENU_PLAYLISTS) {
-            g.setFont(new Font(Font.SANS_SERIF, Font.PLAIN, 13));
-            g.setColor(new Color(184, 203, 189));
-            drawUiText(g, "Выбери, куда добавить трек:", x + 16, y + 72, g.getColor());
-
             List<SpotifyClient.LibraryEntry> playlists = quickMenuPlaylists();
-            int pageSize = 6;
+            int pageSize = 4;
             int pageCount = Math.max(1, (playlists.size() + pageSize - 1) / pageSize);
             quickMenuPage = Math.max(0, Math.min(quickMenuPage, pageCount - 1));
-            int first = quickMenuPage * pageSize;
-            for (int i = 0; i < pageSize; i++) {
-                int index = first + i;
-                int rowY = rowTop + i * 31;
-                g.setColor(index < playlists.size()
-                        ? new Color(20, 32, 24, 238) : new Color(10, 16, 12, 160));
-                g.fillRect(x + 12, rowY, w - 24, 28);
-                if (index < playlists.size()) {
-                    g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 15));
-                    g.setColor(Color.WHITE);
-                    drawReadableText(g, fit(g, playlists.get(index).name(), w - 54),
-                            x + 23, rowY + 19, Color.WHITE);
-                }
+            g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 9));
+            String pageTitle = "ПЛЕЙЛИСТЫ  " + (quickMenuPage + 1) + "/" + pageCount;
+            drawUiText(g, pageTitle, px(0.2), py(8.47), new Color(173, 219, 187));
+            for (int slot = 0; slot < pageSize; slot++) {
+                int index = quickMenuPage * pageSize + slot;
+                String label = index < playlists.size() ? playlists.get(index).name() : "—";
+                drawQuickButtonLabel(g, label,
+                        switch (slot) {
+                            case 0 -> 7.25;
+                            case 1 -> 5.75;
+                            case 2 -> 4.25;
+                            default -> 2.75;
+                        },
+                        switch (slot) {
+                            case 0 -> 8.35;
+                            case 1 -> 6.85;
+                            case 2 -> 5.35;
+                            default -> 3.85;
+                        },
+                        -0.05, 4.85, 13, index < playlists.size() ? text : new Color(110, 125, 114));
             }
-            if (playlists.isEmpty()) {
-                g.setFont(new Font(Font.SANS_SERIF, Font.PLAIN, 15));
-                g.setColor(new Color(220, 228, 221));
-                drawUiText(g, "Список плейлистов пока не загружен.", x + 18, rowTop + 26, g.getColor());
-            }
-            int navY = y + 282;
-            g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 14));
-            g.setColor(new Color(210, 225, 214));
-            drawUiText(g, "‹  Назад", x + 18, navY + 18, g.getColor());
-            drawUiText(g, "‹ Стр.", x + 111, navY + 18, g.getColor());
-            String pageLabel = (quickMenuPage + 1) + " / " + pageCount;
-            drawUiText(g, pageLabel, x + (w - g.getFontMetrics().stringWidth(pageLabel)) / 2,
-                    navY + 18, g.getColor());
-            drawUiText(g, "Стр. ›", x + w - 111, navY + 18, g.getColor());
         } else {
-            List<Integer> actions = quickMenuActionIds();
-            for (int i = 0; i < actions.size(); i++) {
-                int rowY = rowTop + i * 34;
-                g.setColor(i % 2 == 0 ? new Color(18, 30, 22, 242) : new Color(11, 20, 14, 242));
-                g.fillRect(x + 12, rowY, w - 24, 31);
-                g.setColor(new Color(30, 215, 96, 85));
-                g.drawLine(x + 18, rowY + 30, x + w - 18, rowY + 30);
-                g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 16));
-                Color textColor = actions.get(i) == QUICK_CLOSE
-                        ? new Color(183, 197, 187) : new Color(241, 247, 242);
-                drawReadableText(g, quickMenuActionLabel(actions.get(i)), x + 24, rowY + 21, textColor);
-            }
+            drawQuickButtonLabel(g, quickMenuActionLabel(QUICK_TOGGLE_LIKE),
+                    7.25, 8.35, -0.05, 4.85, 13, text);
+            drawQuickButtonLabel(g, quickMenuActionLabel(QUICK_QUEUE),
+                    5.75, 6.85, -0.05, 4.85, 14, text);
+            drawQuickButtonLabel(g, quickMenuActionLabel(QUICK_ADD_TO_PLAYLIST),
+                    4.25, 5.35, -0.05, 4.85, 14, text);
+            boolean hasAlbum = !quickAlbumUri(quickMenuItem, quickMenuSource).isEmpty();
+            drawQuickButtonLabel(g, quickMenuActionLabel(QUICK_OPEN_ALBUM),
+                    2.75, 3.85, -0.05, 4.85, 14,
+                    hasAlbum ? text : new Color(112, 124, 115));
         }
+        // The symbol belongs to the supplied button_close model element; no extra model part is added.
+        drawQuickButtonLabel(g, "←", 5.05, 6.05, 5.25, 6.25, 23, new Color(238, 248, 240));
     }
 
     private static void handleQuickMenuClick(int tx, int ty, SpotifyClient client) {
-        UiRect rect = quickMenuRect();
-        int x = rect.x(), y = rect.y(), w = rect.width();
-        if (tx < x || tx > x + w || ty < y || ty > y + rect.height()) {
-            closeQuickMenu();
-            return;
-        }
-        // Clicks in the title strip can always dismiss the menu.
-        if (tx >= x + w - 38 && ty <= y + 62) {
+        if (!insideQuickMenuSurface(tx, ty)) {
             closeQuickMenu();
             return;
         }
 
-        if (quickMenuView == QUICK_MENU_PLAYLISTS) {
-            if (ty >= y + 270 && ty <= y + 320) {
-                if (tx <= x + 90) {
-                    quickMenuView = QUICK_MENU_ROOT;
-                    quickMenuPage = 0;
-                } else if (tx >= x + w - 145) {
-                    List<SpotifyClient.LibraryEntry> playlists = quickMenuPlaylists();
-                    int pageCount = Math.max(1, (playlists.size() + 5) / 6);
-                    quickMenuPage = Math.min(pageCount - 1, quickMenuPage + 1);
-                } else if (tx >= x + 90 && tx <= x + 145) {
-                    quickMenuPage = Math.max(0, quickMenuPage - 1);
-                }
+        int button = quickMenuButtonAt(tx, ty);
+        if (button == QUICK_BACK) {
+            if (quickMenuView == QUICK_MENU_PLAYLISTS) {
+                quickMenuView = QUICK_MENU_ROOT;
+                quickMenuPage = 0;
                 invalidateQuickMenuTexture();
-                return;
+            } else {
+                closeQuickMenu();
             }
+            return;
+        }
+
+        if (quickMenuView == QUICK_MENU_PLAYLISTS) {
+            if (button < 0 || button == QUICK_BACK) return;
+            int slot = switch (button) {
+                case QUICK_TOGGLE_LIKE -> 0;
+                case QUICK_QUEUE -> 1;
+                case QUICK_ADD_TO_PLAYLIST -> 2;
+                case QUICK_OPEN_ALBUM -> 3;
+                default -> -1;
+            };
             List<SpotifyClient.LibraryEntry> playlists = quickMenuPlaylists();
-            int pageSize = 6;
-            int rowTop = y + 76;
-            int rowIndex = (ty - rowTop) / 31;
-            int playlistIndex = quickMenuPage * pageSize + rowIndex;
-            if (ty >= rowTop && rowIndex >= 0 && rowIndex < pageSize
-                    && playlistIndex >= 0 && playlistIndex < playlists.size()) {
+            int playlistIndex = quickMenuPage * 4 + slot;
+            if (slot >= 0 && playlistIndex < playlists.size()) {
                 client.addToPlaylist(playlists.get(playlistIndex), quickMenuItem, SpotifyPanelMod::say);
                 closeQuickMenu();
             }
             return;
         }
 
-        List<Integer> actions = quickMenuActionIds();
-        int rowIndex = (ty - (y + 76)) / 34;
-        if (ty < y + 76 || rowIndex < 0 || rowIndex >= actions.size()) return;
-        int action = actions.get(rowIndex);
-        switch (action) {
-            case QUICK_PLAY -> {
-                if (quickMenuSource == null) client.playSearchResult(quickMenuItem, SpotifyPanelMod::say);
-                else client.playLibraryItem(quickMenuSource, quickMenuItem, SpotifyPanelMod::say);
-                closeQuickMenu();
-            }
+        switch (button) {
             case QUICK_TOGGLE_LIKE -> {
-                client.setTrackSaved(quickMenuItem, !client.isTrackLiked(quickMenuItem), SpotifyPanelMod::say);
-                closeQuickMenu();
+                if (isQuickTrack(quickMenuItem)) {
+                    client.setTrackSaved(quickMenuItem, !client.isTrackLiked(quickMenuItem), SpotifyPanelMod::say);
+                    closeQuickMenu();
+                }
             }
             case QUICK_QUEUE -> {
-                client.addToQueue(quickMenuItem, SpotifyPanelMod::say);
-                closeQuickMenu();
+                if (isQuickTrack(quickMenuItem)) {
+                    client.addToQueue(quickMenuItem, SpotifyPanelMod::say);
+                    closeQuickMenu();
+                }
             }
             case QUICK_ADD_TO_PLAYLIST -> {
-                quickMenuView = QUICK_MENU_PLAYLISTS;
-                quickMenuPage = 0;
-                invalidateQuickMenuTexture();
+                if (isQuickTrack(quickMenuItem)) {
+                    quickMenuView = QUICK_MENU_PLAYLISTS;
+                    quickMenuPage = 0;
+                    invalidateQuickMenuTexture();
+                }
             }
             case QUICK_OPEN_ALBUM -> openQuickAlbum(client);
-            case QUICK_OPEN_ARTIST -> openQuickArtist(client);
-            default -> closeQuickMenu();
+            default -> {
+                // Empty body space and non-interactive surfaces do not trigger actions.
+            }
         }
     }
 
@@ -2807,15 +2838,11 @@ public final class WorldPanel {
         closeQuickMenu();
     }
 
-    private static void openQuickArtist(SpotifyClient client) {
-        SpotifyClient.Item item = quickMenuItem;
+    private static boolean openArtistPage(SpotifyClient.Item item) {
         String uri = item == null ? "" : item.artistUri();
         String id = SpotifyClient.parseSpotifyId(uri, "artist");
-        if (id == null) {
-            SpotifyPanelMod.say("Не удалось определить исполнителя Spotify.");
-            closeQuickMenu();
-            return;
-        }
+        if (id == null) return false;
+
         temporarySelectedEntry = new SpotifyClient.LibraryEntry(id,
                 safe(item.artistName(), "Исполнитель"), "Spotify", 0, "", uri, "artist");
         selectedLibraryKey = temporarySelectedEntry.key();
@@ -2826,6 +2853,7 @@ public final class WorldPanel {
         viewTransition = 0.0;
         setSearchText("");
         closeQuickMenu();
+        return true;
     }
 
     // -------------------------------------------------------------------- click handling against the model's world-space front
@@ -2840,8 +2868,12 @@ public final class WorldPanel {
         long windowHandle = mc.getWindow().getHandle();
         boolean down = inputAvailable
                 && GLFW.glfwGetMouseButton(windowHandle, GLFW.GLFW_MOUSE_BUTTON_LEFT) == GLFW.GLFW_PRESS;
+        boolean rightDown = inputAvailable
+                && GLFW.glfwGetMouseButton(windowHandle, GLFW.GLFW_MOUSE_BUTTON_RIGHT) == GLFW.GLFW_PRESS;
         boolean clicked = down && !wasLeftDown;
+        boolean rightClicked = rightDown && !wasRightDown;
         boolean released = !down && wasLeftDown;
+        wasRightDown = rightDown;
 
         // When neither chat input nor panel interaction is active, preserve vanilla mouse control.
         if (!inputAvailable) {
@@ -2854,6 +2886,7 @@ public final class WorldPanel {
             lastDragSeekMs = -1;
             lastDragVolume = -1;
             wasLeftDown = false;
+            wasRightDown = false;
             return;
         }
 
@@ -2877,7 +2910,8 @@ public final class WorldPanel {
             return;
         }
 
-        Vec3d faceCenter = modelPoint(MODEL_OVERLAY_X, MODEL_CENTER_Y, 0, cx, cy, cz, wx, wz, nx, nz);
+        double pointerPlaneX = quickMenuOpen ? QUICK_MODEL_OVERLAY_X : MODEL_OVERLAY_X;
+        Vec3d faceCenter = modelPoint(pointerPlaneX, MODEL_CENTER_Y, 0, cx, cy, cz, wx, wz, nx, nz);
         // Unbounded intersection is used while dragging so the pointer can move slightly
         // outside the bar and still clamp to 0% / 100% without losing the drag.
         double[] uv = intersectUvUnbounded(cameraPos, ray, faceCenter, wx, wz, nx, nz, MODEL_WIDTH, MODEL_HEIGHT);
@@ -2922,14 +2956,37 @@ public final class WorldPanel {
             return;
         }
 
-        if (!clicked) {
+        if (!clicked && !rightClicked) {
             wasLeftDown = down;
             return;
         }
 
-        // The context menu owns clicks until it is dismissed or an action is chosen.
+        // The mini-panel owns left-clicks until an action is chosen.
         if (quickMenuOpen) {
-            handleQuickMenuClick(tx, ty, client);
+            if (clicked) handleQuickMenuClick(tx, ty, client);
+            wasLeftDown = down;
+            return;
+        }
+
+        // Right-click is reserved for opening the context menu on a track row.
+        if (rightClicked) {
+            if (searchMode() && tx >= px(-9.4) && tx <= px(5.2)
+                    && ty >= py(SEARCH_RESULTS_TOP) + 59 && ty <= py(2.4)) {
+                double hitTrackScroll = Double.isFinite(paintedTrackScroll) ? paintedTrackScroll : trackScrollVisual;
+                int itemIndex = (int) Math.floor((ty - (py(SEARCH_RESULTS_TOP) + 59))
+                        / (double) SEARCH_RESULT_ROW_HEIGHT + hitTrackScroll);
+                if (itemIndex >= 0 && itemIndex < searchResults.size()) {
+                    openQuickActions(searchResults.get(itemIndex), null);
+                }
+            } else if (!searchMode() && selected != null && items != null
+                    && tx >= px(-9.4) && tx <= px(5.2)
+                    && ty >= py(9.2) + 43 && ty <= py(2.4)) {
+                double hitTrackScroll = Double.isFinite(paintedTrackScroll) ? paintedTrackScroll : trackScrollVisual;
+                int itemIndex = (int) Math.floor((ty - (py(9.2) + 43)) / 42.0 + hitTrackScroll);
+                if (itemIndex >= 0 && itemIndex < items.size()) {
+                    openQuickActions(items.get(itemIndex), selected);
+                }
+            }
             wasLeftDown = down;
             return;
         }
@@ -3013,7 +3070,13 @@ public final class WorldPanel {
             int itemIndex = (int) Math.floor((ty - (py(SEARCH_RESULTS_TOP) + 59))
                     / (double) SEARCH_RESULT_ROW_HEIGHT + hitTrackScroll);
             if (itemIndex >= 0 && itemIndex < searchResults.size()) {
-                openQuickActions(searchResults.get(itemIndex), null);
+                SpotifyClient.Item item = searchResults.get(itemIndex);
+                int artistLeft = x0 + 290, artistRight = (x1 - 62) - 14;
+                if (tx >= artistLeft && tx <= artistRight && openArtistPage(item)) {
+                    wasLeftDown = down;
+                    return;
+                }
+                client.playSearchResult(item, SpotifyPanelMod::say);
             }
             wasLeftDown = down;
             return;
@@ -3028,7 +3091,13 @@ public final class WorldPanel {
             double hitTrackScroll = Double.isFinite(paintedTrackScroll) ? paintedTrackScroll : trackScrollVisual;
             int itemIndex = (int) Math.floor((ty - (py(9.2) + 43)) / 42.0 + hitTrackScroll);
             if (itemIndex >= 0 && itemIndex < items.size()) {
-                openQuickActions(items.get(itemIndex), selected);
+                SpotifyClient.Item item = items.get(itemIndex);
+                int artistLeft = x0 + 290, artistRight = (x1 - 62) - 14;
+                if (tx >= artistLeft && tx <= artistRight && openArtistPage(item)) {
+                    wasLeftDown = down;
+                    return;
+                }
+                client.playLibraryItem(selected, item, SpotifyPanelMod::say);
                 wasLeftDown = down;
                 return;
             }
