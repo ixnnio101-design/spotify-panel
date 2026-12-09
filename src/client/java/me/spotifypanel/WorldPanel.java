@@ -91,6 +91,12 @@ public final class WorldPanel {
     private static final double MODEL_OVERLAY_X = -0.28;
     private static final double QUICK_MODEL_OVERLAY_X = -1.18;
     private static final double MODEL_CENTER_Y = 7.0;
+    private static final double QUICK_MIN_Y = 2.5, QUICK_MAX_Y = 8.6;
+    private static final double QUICK_MIN_Z = -0.3, QUICK_MAX_Z = 6.25;
+    private static final double QUICK_CENTER_Y = (QUICK_MIN_Y + QUICK_MAX_Y) * 0.5;
+    private static final double QUICK_CENTER_Z = (QUICK_MIN_Z + QUICK_MAX_Z) * 0.5;
+    private static final double QUICK_WIDTH = MODEL_WIDTH * (QUICK_MAX_Z - QUICK_MIN_Z) / 22.0;
+    private static final double QUICK_HEIGHT = MODEL_HEIGHT * (QUICK_MAX_Y - QUICK_MIN_Y) / 14.0;
 
     // Attach the panel to the interpolated player body in every perspective.
     // Camera position is reserved for view projection and mouse-ray calculations.
@@ -377,7 +383,7 @@ public final class WorldPanel {
     /** Prevents normal block/entity attacks only while the crosshair is over this panel. */
     public static boolean shouldConsumeAttack() {
         MinecraftClient mc = MinecraftClient.getInstance();
-        return interactionMode && crosshairOnPanel && mc.currentScreen == null;
+        return interactionMode && (crosshairOnPanel || quickMenuOpen) && mc.currentScreen == null;
     }
 
     private static List<ModelPart> loadBlockbenchModel(String modelFile) {
@@ -902,11 +908,19 @@ public final class WorldPanel {
         Vec3d ray = mouseRay(mc, mx, my, sw, sh);
         if (ray == null) return;
         double planeX = quickMenuOpen ? QUICK_MODEL_OVERLAY_X : MODEL_OVERLAY_X;
-        Vec3d faceCenter = modelPoint(planeX, MODEL_CENTER_Y, 0, cx, cy, cz, wx, wz, nx, nz);
-        double[] uv = intersectUv(cameraPos, ray, faceCenter, wx, wz, nx, nz, MODEL_WIDTH, MODEL_HEIGHT);
+        double centerY = quickMenuOpen ? QUICK_CENTER_Y : MODEL_CENTER_Y;
+        double centerZ = quickMenuOpen ? QUICK_CENTER_Z : 0.0;
+        double width = quickMenuOpen ? QUICK_WIDTH : MODEL_WIDTH;
+        double height = quickMenuOpen ? QUICK_HEIGHT : MODEL_HEIGHT;
+        Vec3d faceCenter = modelPoint(planeX, centerY, centerZ, cx, cy, cz, wx, wz, nx, nz);
+        double[] uv = intersectUv(cameraPos, ray, faceCenter, wx, wz, nx, nz, width, height);
         if (uv == null) return;
-        int tx = (int) (uv[0] * UI_W);
-        int ty = (int) (uv[1] * UI_H);
+        int tx = quickMenuOpen
+                ? px(QUICK_MIN_Z + uv[0] * (QUICK_MAX_Z - QUICK_MIN_Z))
+                : (int) (uv[0] * UI_W);
+        int ty = quickMenuOpen
+                ? py(QUICK_MIN_Y + (1.0 - uv[1]) * (QUICK_MAX_Y - QUICK_MIN_Y))
+                : (int) (uv[1] * UI_H);
         if (quickMenuOpen) {
             if (insideQuickMenuSurface(tx, ty)) scrollArea = 4;
             return;
@@ -2593,14 +2607,20 @@ public final class WorldPanel {
                                           double cx, double cy, double cz, double wx, double wz, double nx, double nz) {
         if (quickOverlayTexture == null) return;
         VertexConsumer vc = context.consumers().getBuffer(RenderLayers.entityCutoutNoCull(QUICK_OVERLAY_TEXTURE_ID));
-        Vec3d p0 = modelPoint(QUICK_MODEL_OVERLAY_X, 0, -11, cx, cy, cz, wx, wz, nx, nz);
-        Vec3d p1 = modelPoint(QUICK_MODEL_OVERLAY_X, 0, 11, cx, cy, cz, wx, wz, nx, nz);
-        Vec3d p2 = modelPoint(QUICK_MODEL_OVERLAY_X, 14.0, 11, cx, cy, cz, wx, wz, nx, nz);
-        Vec3d p3 = modelPoint(QUICK_MODEL_OVERLAY_X, 14.0, -11, cx, cy, cz, wx, wz, nx, nz);
-        overlayVertex(vc, matrix, p0, 0, 1);
-        overlayVertex(vc, matrix, p1, 1, 1);
-        overlayVertex(vc, matrix, p2, 1, 0);
-        overlayVertex(vc, matrix, p3, 0, 0);
+        Vec3d p0 = modelPoint(QUICK_MODEL_OVERLAY_X, QUICK_MIN_Y, QUICK_MIN_Z, cx, cy, cz, wx, wz, nx, nz);
+        Vec3d p1 = modelPoint(QUICK_MODEL_OVERLAY_X, QUICK_MIN_Y, QUICK_MAX_Z, cx, cy, cz, wx, wz, nx, nz);
+        Vec3d p2 = modelPoint(QUICK_MODEL_OVERLAY_X, QUICK_MAX_Y, QUICK_MAX_Z, cx, cy, cz, wx, wz, nx, nz);
+        Vec3d p3 = modelPoint(QUICK_MODEL_OVERLAY_X, QUICK_MAX_Y, QUICK_MIN_Z, cx, cy, cz, wx, wz, nx, nz);
+
+        // These UVs are the mini-panel's rectangle inside the main logical UI coordinate system.
+        float u0 = (float) ((QUICK_MIN_Z + 11.0) / 22.0);
+        float u1 = (float) ((QUICK_MAX_Z + 11.0) / 22.0);
+        float vTop = (float) ((14.0 - QUICK_MAX_Y) / 14.0);
+        float vBottom = (float) ((14.0 - QUICK_MIN_Y) / 14.0);
+        overlayVertex(vc, matrix, p0, u0, vBottom);
+        overlayVertex(vc, matrix, p1, u1, vBottom);
+        overlayVertex(vc, matrix, p2, u1, vTop);
+        overlayVertex(vc, matrix, p3, u0, vTop);
     }
 
     private static void overlayVertex(VertexConsumer vc, Matrix4f matrix, Vec3d p,
@@ -2623,8 +2643,7 @@ public final class WorldPanel {
     }
 
     private static boolean insideQuickMenuSurface(int tx, int ty) {
-        return insideModelButton(tx, ty, 2.5, 8.6, -0.3, 5.1)
-                || insideModelButton(tx, ty, 5.05, 6.05, 5.25, 6.25);
+        return insideModelButton(tx, ty, QUICK_MIN_Y, QUICK_MAX_Y, QUICK_MIN_Z, QUICK_MAX_Z);
     }
 
     private static int quickMenuButtonAt(int tx, int ty) {
@@ -2710,31 +2729,35 @@ public final class WorldPanel {
     private static void paintQuickActions(Graphics2D g) {
         if (quickMenuItem == null) return;
         Color text = new Color(245, 250, 246);
+
+        // The narrow header belongs to the free strip above the first physical button.
+        String heading = quickMenuView == QUICK_MENU_PLAYLISTS
+                ? "ВЫБЕРИ ПЛЕЙЛИСТ"
+                : safe(quickMenuItem.title(), "ДЕЙСТВИЯ С ТРЕКОМ");
+        g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 10));
+        String visibleHeading = fit(g, heading, px(5.0) - px(-0.2));
+        int headingX = px(-0.2) + Math.max(2, (px(5.0) - px(-0.2)
+                - g.getFontMetrics().stringWidth(visibleHeading)) / 2);
+        drawReadableText(g, visibleHeading, headingX, py(8.43), new Color(228, 244, 233));
+
         if (quickMenuView == QUICK_MENU_PLAYLISTS) {
             List<SpotifyClient.LibraryEntry> playlists = quickMenuPlaylists();
             int pageSize = 4;
             int pageCount = Math.max(1, (playlists.size() + pageSize - 1) / pageSize);
             quickMenuPage = Math.max(0, Math.min(quickMenuPage, pageCount - 1));
+            String pageLabel = (quickMenuPage + 1) + "/" + pageCount;
             g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 9));
-            String pageTitle = "ПЛЕЙЛИСТЫ  " + (quickMenuPage + 1) + "/" + pageCount;
-            drawUiText(g, pageTitle, px(0.2), py(8.47), new Color(173, 219, 187));
+            drawUiText(g, pageLabel, px(5.2), py(5.55), new Color(177, 218, 188));
+
+            double[][] rows = {
+                    {7.25, 8.35}, {5.75, 6.85}, {4.25, 5.35}, {2.75, 3.85}
+            };
             for (int slot = 0; slot < pageSize; slot++) {
                 int index = quickMenuPage * pageSize + slot;
                 String label = index < playlists.size() ? playlists.get(index).name() : "—";
-                drawQuickButtonLabel(g, label,
-                        switch (slot) {
-                            case 0 -> 7.25;
-                            case 1 -> 5.75;
-                            case 2 -> 4.25;
-                            default -> 2.75;
-                        },
-                        switch (slot) {
-                            case 0 -> 8.35;
-                            case 1 -> 6.85;
-                            case 2 -> 5.35;
-                            default -> 3.85;
-                        },
-                        -0.05, 4.85, 13, index < playlists.size() ? text : new Color(110, 125, 114));
+                drawQuickButtonLabel(g, label, rows[slot][0], rows[slot][1],
+                        -0.05, 4.85, 13,
+                        index < playlists.size() ? text : new Color(110, 125, 114));
             }
         } else {
             drawQuickButtonLabel(g, quickMenuActionLabel(QUICK_TOGGLE_LIKE),
@@ -2748,8 +2771,10 @@ public final class WorldPanel {
                     2.75, 3.85, -0.05, 4.85, 14,
                     hasAlbum ? text : new Color(112, 124, 115));
         }
-        // The symbol belongs to the supplied button_close model element; no extra model part is added.
-        drawQuickButtonLabel(g, "←", 5.05, 6.05, 5.25, 6.25, 23, new Color(238, 248, 240));
+
+        // button_close IS the back arrow. No extra model element is created.
+        drawQuickButtonLabel(g, "←", 5.05, 6.05, 5.25, 6.25, 22,
+                new Color(238, 248, 240));
     }
 
     private static void handleQuickMenuClick(int tx, int ty, SpotifyClient client) {
@@ -2911,10 +2936,14 @@ public final class WorldPanel {
         }
 
         double pointerPlaneX = quickMenuOpen ? QUICK_MODEL_OVERLAY_X : MODEL_OVERLAY_X;
-        Vec3d faceCenter = modelPoint(pointerPlaneX, MODEL_CENTER_Y, 0, cx, cy, cz, wx, wz, nx, nz);
-        // Unbounded intersection is used while dragging so the pointer can move slightly
-        // outside the bar and still clamp to 0% / 100% without losing the drag.
-        double[] uv = intersectUvUnbounded(cameraPos, ray, faceCenter, wx, wz, nx, nz, MODEL_WIDTH, MODEL_HEIGHT);
+        double pointerCenterY = quickMenuOpen ? QUICK_CENTER_Y : MODEL_CENTER_Y;
+        double pointerCenterZ = quickMenuOpen ? QUICK_CENTER_Z : 0.0;
+        double pointerWidth = quickMenuOpen ? QUICK_WIDTH : MODEL_WIDTH;
+        double pointerHeight = quickMenuOpen ? QUICK_HEIGHT : MODEL_HEIGHT;
+        Vec3d faceCenter = modelPoint(pointerPlaneX, pointerCenterY, pointerCenterZ,
+                cx, cy, cz, wx, wz, nx, nz);
+        double[] uv = intersectUvUnbounded(cameraPos, ray, faceCenter, wx, wz, nx, nz,
+                pointerWidth, pointerHeight);
         if (uv == null) {
             crosshairOnPanel = false;
             if (crosshairInput) crosshairAimU = Double.NaN;
@@ -2928,14 +2957,18 @@ public final class WorldPanel {
             return;
         }
         boolean insidePanel = uv[0] >= 0.0 && uv[0] <= 1.0 && uv[1] >= 0.0 && uv[1] <= 1.0;
-        crosshairOnPanel = crosshairInput && insidePanel;
-        crosshairAimU = crosshairInput && insidePanel ? uv[0] : Double.NaN;
-        if (crosshairInput && !insidePanel && dragMode == DRAG_NONE) {
+        crosshairOnPanel = crosshairInput && (insidePanel || quickMenuOpen);
+        crosshairAimU = crosshairInput && insidePanel && !quickMenuOpen ? uv[0] : Double.NaN;
+        if (crosshairInput && !insidePanel && dragMode == DRAG_NONE && !quickMenuOpen) {
             wasLeftDown = down;
             return;
         }
-        int tx = (int) Math.round(uv[0] * UI_W);
-        int ty = (int) Math.round(uv[1] * UI_H);
+        int tx = quickMenuOpen
+                ? px(QUICK_MIN_Z + uv[0] * (QUICK_MAX_Z - QUICK_MIN_Z))
+                : (int) Math.round(uv[0] * UI_W);
+        int ty = quickMenuOpen
+                ? py(QUICK_MIN_Y + (1.0 - uv[1]) * (QUICK_MAX_Y - QUICK_MIN_Y))
+                : (int) Math.round(uv[1] * UI_H);
         SpotifyClient client = SpotifyPanelMod.spotify;
 
         int bottomTop = py(2.3), bottomBottom = py(0.2);
@@ -3071,7 +3104,8 @@ public final class WorldPanel {
                     / (double) SEARCH_RESULT_ROW_HEIGHT + hitTrackScroll);
             if (itemIndex >= 0 && itemIndex < searchResults.size()) {
                 SpotifyClient.Item item = searchResults.get(itemIndex);
-                int artistLeft = x0 + 290, artistRight = (x1 - 62) - 14;
+                int contentX0 = px(-9.4), contentX1 = px(5.2);
+                int artistLeft = contentX0 + 290, artistRight = (contentX1 - 62) - 14;
                 if (tx >= artistLeft && tx <= artistRight && openArtistPage(item)) {
                     wasLeftDown = down;
                     return;
@@ -3092,7 +3126,8 @@ public final class WorldPanel {
             int itemIndex = (int) Math.floor((ty - (py(9.2) + 43)) / 42.0 + hitTrackScroll);
             if (itemIndex >= 0 && itemIndex < items.size()) {
                 SpotifyClient.Item item = items.get(itemIndex);
-                int artistLeft = x0 + 290, artistRight = (x1 - 62) - 14;
+                int contentX0 = px(-9.4), contentX1 = px(5.2);
+                int artistLeft = contentX0 + 290, artistRight = (contentX1 - 62) - 14;
                 if (tx >= artistLeft && tx <= artistRight && openArtistPage(item)) {
                     wasLeftDown = down;
                     return;
