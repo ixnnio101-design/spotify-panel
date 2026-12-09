@@ -92,8 +92,8 @@ public final class WorldPanel {
     // The mini model sits clearly in front of the main panel instead of sharing its surface.
     private static final double QUICK_MODEL_OVERLAY_X = -2.08;
     private static final double MODEL_CENTER_Y = 7.0;
-    private static final double QUICK_MIN_Y = 2.5, QUICK_MAX_Y = 9.6;
-    private static final double QUICK_MIN_Z = -0.3, QUICK_MAX_Z = 6.25;
+    private static final double QUICK_MIN_Y = 2.4, QUICK_MAX_Y = 9.6;
+    private static final double QUICK_MIN_Z = -0.4, QUICK_MAX_Z = 6.4;
     private static final double QUICK_CENTER_Y = (QUICK_MIN_Y + QUICK_MAX_Y) * 0.5;
     private static final double QUICK_CENTER_Z = (QUICK_MIN_Z + QUICK_MAX_Z) * 0.5;
     private static final double QUICK_WIDTH = MODEL_WIDTH * (QUICK_MAX_Z - QUICK_MIN_Z) / 22.0;
