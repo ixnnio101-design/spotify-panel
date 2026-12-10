@@ -13,7 +13,7 @@ public class BoundedLruCacheTest {
         cache.put("a", new byte[6]);
         cache.put("b", new byte[4]);
         assertNotNull(cache.get("a")); // "a" becomes most recently used.
-        cache.put("c", new byte[5]);
+        cache.put("c", new byte[4]);
 
         assertNull(cache.get("b"));
         assertNotNull(cache.get("a"));
