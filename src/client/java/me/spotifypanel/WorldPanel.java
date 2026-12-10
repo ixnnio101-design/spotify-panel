@@ -2696,7 +2696,7 @@ public final class WorldPanel {
 
         for (OverlaySurface surface : SHADOW_SURFACES) {
             UiRect r = surface.region();
-            int spread = surface == SEARCH_SURFACE ? 7 : 10;
+            int spread = surface.modelX() == SEARCH_LAYER_X ? 7 : 10;
             paintSoftDepthShadow(g, r, spread, 42);
         }
 
