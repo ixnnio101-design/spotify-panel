@@ -525,7 +525,7 @@ public final class WorldPanel {
             }
             lastFollowPositionNs = now;
             cx = smoothedFollowX;
-            centerY = smoothedFollowY + Math.sin(now * 0.00078) * 0.006;
+            centerY = smoothedFollowY + Math.sin(now / 1_000_000_000.0 * 0.85) * 0.008;
             cz = smoothedFollowZ;
         }
 
