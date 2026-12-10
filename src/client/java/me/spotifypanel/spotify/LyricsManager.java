@@ -269,7 +269,13 @@ public final class LyricsManager {
                                         uri, title, artist, album, durationSeconds, isrc, true)));
                         requests.add(full);
                         total++;
-                        LOG.debug("LiriQo fast pass missed {}; started full search in remaining budget", title);
+                        // The full pass has its own 6.5s HTTP timeout. Extend the overall
+                        // deadline so it is not cancelled merely because the fast pass
+                        // already consumed most of the original 8s search budget.
+                        long fullPassDeadline = System.nanoTime()
+                                + TimeUnit.MILLISECONDS.toNanos(LYRICS_PROVIDER_TIMEOUT_MS + 250L);
+                        deadlineNanos = Math.max(deadlineNanos, fullPassDeadline);
+                        LOG.debug("LiriQo fast pass missed {}; started full search with its own time budget", title);
                     }
 
                     if (candidate != null && candidate.status() == LyricsStatus.FOUND
@@ -302,10 +308,17 @@ public final class LyricsManager {
         }
 
         if (instrumentalCandidate != null) return instrumentalCandidate;
-        if (lastError != null) return lastError;
         if (completed < total) {
+            LOG.debug("Lyrics search for {} ended with {}/{} providers completed; last provider error: {}",
+                    title, completed, total, lastError == null ? "none" : lastError.message());
             return new Lyrics(uri, LyricsStatus.ERROR, false, List.of(), List.of(),
-                    "Источники не успели ответить за 8 секунд");
+                    "Часть источников не успела ответить; текст не удалось подтвердить");
+        }
+        if (lastError != null) {
+            LOG.debug("No synced lyrics found for {}; at least one provider failed: {}",
+                    title, lastError.message());
+            return new Lyrics(uri, LyricsStatus.ERROR, false, List.of(), List.of(),
+                    "Часть источников временно недоступна; остальные не нашли синхронизированный текст");
         }
         return new Lyrics(uri, LyricsStatus.NOT_FOUND, false, List.of(), List.of(),
                 "Синхронизированный текст не найден");
