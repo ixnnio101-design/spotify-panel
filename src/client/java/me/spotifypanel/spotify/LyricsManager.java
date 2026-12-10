@@ -254,8 +254,8 @@ public final class LyricsManager {
                     Lyrics candidate = finished.get();
 
                     // fast=1 is latency-oriented and can return fewer candidates.
-                    // On a miss, run one completeness-oriented full search in the
-                    // remaining portion of this same deadline (never add a second wait).
+                    // On a miss, run one completeness-oriented full search and extend
+                    // the deadline only enough to let that fallback request finish.
                     boolean fastSearchMissed = candidate != null
                             && (candidate.status() == LyricsStatus.NOT_FOUND
                             || (candidate.status() == LyricsStatus.ERROR
