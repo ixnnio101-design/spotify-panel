@@ -52,6 +52,7 @@ import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.util.OptionalDouble;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -59,6 +60,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Consumer;
+import java.util.regex.Pattern;
 
 /**
  * Renders the user's flat, layered Blockbench Spotify panel in world space.
@@ -99,6 +101,9 @@ public final class WorldPanel {
     private static final Identifier MATERIAL_TEXTURE_ID = Identifier.of("spotify-panel", "textures/misc/panel_material.png");
     private static final Identifier OVERLAY_TEXTURE_ID = Identifier.of("spotify-panel", "dynamic/model_overlay");
     private static NativeImageBackedTexture overlayTexture;
+    // Library snapshots are immutable, so the key index only needs rebuilding when the list instance changes.
+    private static List<SpotifyClient.LibraryEntry> indexedLibraryRef;
+    private static Map<String, SpotifyClient.LibraryEntry> indexedLibraryByKey = Map.of();
     // Overlay is retained in memory and only dirty UI regions are repainted/uploaded.
     // The 3D quad still renders every world frame; this cache only controls texture work.
     private static boolean overlayInitialized;
@@ -137,6 +142,9 @@ public final class WorldPanel {
     private static double lyricsTransitionFromPosition = Double.NaN;
     private static double lyricsTransitionToPosition = Double.NaN;
     private static List<WrappedLyricLine> wrappedSyncedLyrics = List.of();
+    private static int[] firstWrappedIndexBySource = new int[0];
+    private static final Pattern LYRICS_LINE_BREAK_PATTERN = Pattern.compile("\\n");
+    private static final Pattern LYRICS_WORD_SEPARATOR_PATTERN = Pattern.compile("\\s+");
     private static final Font LYRICS_NORMAL_FONT = new Font(Font.SANS_SERIF, Font.PLAIN, 11);
     private static final Font LYRICS_ACTIVE_FONT = new Font(Font.SANS_SERIF, Font.BOLD, 14);
     private static final long LYRICS_ANIMATION_FRAME_NS = 8_333_333L; // up to 120 Hz
@@ -987,15 +995,23 @@ public final class WorldPanel {
     }
 
     private static SpotifyClient.LibraryEntry selectedLibraryEntry(List<SpotifyClient.LibraryEntry> entries) {
+        if (entries != indexedLibraryRef) {
+            Map<String, SpotifyClient.LibraryEntry> rebuilt = new HashMap<>(Math.max(16, entries.size()));
+            for (SpotifyClient.LibraryEntry entry : entries) {
+                rebuilt.putIfAbsent(entry.key(), entry);
+            }
+            indexedLibraryByKey = Map.copyOf(rebuilt);
+            indexedLibraryRef = entries;
+        }
         if (entries.isEmpty()) {
             selectedLibraryKey = "";
             return null;
         }
-        for (SpotifyClient.LibraryEntry entry : entries) {
-            if (entry.key().equals(selectedLibraryKey)) return entry;
-        }
-        selectedLibraryKey = entries.get(0).key();
-        return entries.get(0);
+        SpotifyClient.LibraryEntry selected = indexedLibraryByKey.get(selectedLibraryKey);
+        if (selected != null) return selected;
+        selected = entries.get(0);
+        selectedLibraryKey = selected.key();
+        return selected;
     }
 
     private static void ensureOverlayTexture(MinecraftClient mc) {
@@ -1062,6 +1078,7 @@ public final class WorldPanel {
             overlayInitialized = true;
             rememberOverlayState(snapshot, libraryEntries, selectedKey, items, isSearchMode,
                     trackUri, trackTitle, trackArtists, trackCover, trackDuration, now);
+            rememberFullOverlayLyricsState(snapshot, now);
             paintedVolume = (int) Math.round(Math.max(0.0, Math.min(100.0, displayedVolume)));
             paintedProgressSecond = Math.max(0L, Math.round(displayedProgressMs) / 1000L);
             paintedSideScroll = sideScrollVisual;
@@ -1360,28 +1377,28 @@ public final class WorldPanel {
         paintedTrackDuration = trackDuration;
         paintedStatus = snapshot.status();
         paintedPlaying = snapshot.playing();
+        // Per-frame snapshots must not advance lyrics paint state or animation clocks.
+        // Those values are committed only after the lyrics pixels are actually uploaded.
+        overlayInitialized = true;
+    }
+
+    private static void rememberFullOverlayLyricsState(SpotifyClient.Snapshot snapshot, long now) {
         SpotifyClient.Lyrics currentLyrics = SpotifyPanelMod.spotify.lyrics();
         ensureLyricsLayout(currentLyrics);
-        int activeLyricsLine = currentSyncedLyricIndex(currentLyrics, snapshot.currentProgress());
-        int activeLyricsVisualLine = firstWrappedIndexForSource(activeLyricsLine);
-        if (!Double.isFinite(lyricsVisualPosition) || currentLyrics != lyricsAnimationRef) {
-            lyricsVisualPosition = activeLyricsVisualLine;
-            lyricsAnimationRef = currentLyrics;
-            lyricsAnimationSourceIndex = activeLyricsLine;
-            lyricsTransitionFromSourceIndex = activeLyricsLine;
-            lyricsTransitionToSourceIndex = activeLyricsLine;
-            lyricsTransitionFromPosition = activeLyricsVisualLine;
-            lyricsTransitionToPosition = activeLyricsVisualLine;
-        }
+        int activeLine = currentSyncedLyricIndex(currentLyrics, snapshot.currentProgress());
+        int activeVisualLine = firstWrappedIndexForSource(activeLine);
+        lyricsVisualPosition = activeVisualLine;
+        lyricsAnimationRef = currentLyrics;
+        lyricsAnimationSourceIndex = activeLine;
+        lyricsTransitionFromSourceIndex = activeLine;
+        lyricsTransitionToSourceIndex = activeLine;
+        lyricsTransitionFromPosition = activeVisualLine;
+        lyricsTransitionToPosition = activeVisualLine;
         paintedLyricsRef = currentLyrics;
-        paintedLyricsLineIndex = activeLyricsLine;
-        paintedLyricsVisualPosition = lyricsVisualPosition;
-        lastLyricsAnimationNs = System.nanoTime();
-        lastLyricsRegionPaintNs = lastLyricsAnimationNs;
-        // Dynamic painted values are advanced only by the region that actually
-        // uploads them. Do not overwrite these here: throttled scroll/progress
-        // regions must remain dirty until their next partial refresh.
-        overlayInitialized = true;
+        paintedLyricsLineIndex = activeLine;
+        paintedLyricsVisualPosition = activeVisualLine;
+        lastLyricsAnimationNs = now;
+        lastLyricsRegionPaintNs = now;
     }
 
     private static void repaintRegion(NativeImageBackedTexture texture, UiRect logicalRect,
@@ -2161,7 +2178,11 @@ public final class WorldPanel {
         if (lyrics == lyricsLayoutRef) return;
         lyricsLayoutRef = lyrics;
         List<WrappedLyricLine> synced = new ArrayList<>();
-        if (lyrics != null && lyrics.status() == SpotifyClient.LyricsStatus.FOUND) {
+        int sourceLineCount = lyrics != null && lyrics.status() == SpotifyClient.LyricsStatus.FOUND
+                ? lyrics.syncedLines().size() : 0;
+        int[] firstWrapped = new int[sourceLineCount];
+        Arrays.fill(firstWrapped, -1);
+        if (sourceLineCount > 0) {
             Graphics2D measureGraphics = OVERLAY_IMAGE.createGraphics();
             // Synced lines must fit even when every wrapped fragment of the active
             // source lyric is shown in the larger bold font. Plain lyrics use the
@@ -2169,17 +2190,17 @@ public final class WorldPanel {
             measureGraphics.setFont(LYRICS_ACTIVE_FONT);
             FontMetrics syncedMetrics = measureGraphics.getFontMetrics();
             int textWidth = Math.max(24, nowPlayingLyricsRect().width() - 34);
-            if (!lyrics.syncedLines().isEmpty()) {
-                for (int sourceIndex = 0; sourceIndex < lyrics.syncedLines().size(); sourceIndex++) {
-                    SpotifyClient.LyricLine source = lyrics.syncedLines().get(sourceIndex);
-                    for (String fragment : wrapLyricsText(source.text(), syncedMetrics, textWidth)) {
-                        synced.add(new WrappedLyricLine(sourceIndex, fragment));
-                    }
+            for (int sourceIndex = 0; sourceIndex < sourceLineCount; sourceIndex++) {
+                SpotifyClient.LyricLine source = lyrics.syncedLines().get(sourceIndex);
+                firstWrapped[sourceIndex] = synced.size();
+                for (String fragment : wrapLyricsText(source.text(), syncedMetrics, textWidth)) {
+                    synced.add(new WrappedLyricLine(sourceIndex, fragment));
                 }
             }
             measureGraphics.dispose();
         }
         wrappedSyncedLyrics = List.copyOf(synced);
+        firstWrappedIndexBySource = firstWrapped;
         if (lyrics != lyricsAnimationRef) {
             long progress = progressVisualInitialized ? Math.round(displayedProgressMs) : 0L;
             int sourceIndex = currentSyncedLyricIndex(lyrics, progress);
@@ -2201,7 +2222,7 @@ public final class WorldPanel {
             return result;
         }
         String normalized = text.replace("\r", "");
-        String[] paragraphs = normalized.split("\\n", -1);
+        String[] paragraphs = LYRICS_LINE_BREAK_PATTERN.split(normalized, -1);
         for (String paragraph : paragraphs) {
             String trimmed = paragraph.trim();
             if (trimmed.isEmpty()) {
@@ -2209,7 +2230,7 @@ public final class WorldPanel {
                 continue;
             }
             StringBuilder current = new StringBuilder();
-            for (String word : trimmed.split("\\s+")) {
+            for (String word : LYRICS_WORD_SEPARATOR_PATTERN.split(trimmed)) {
                 if (word.isEmpty()) continue;
                 String candidate = current.isEmpty() ? word : current + " " + word;
                 if (metrics.stringWidth(candidate) <= maxWidth) {
@@ -2247,22 +2268,12 @@ public final class WorldPanel {
     }
 
     private static int firstWrappedIndexForSource(int sourceIndex) {
-        if (sourceIndex < 0 || wrappedSyncedLyrics.isEmpty()) return 0;
-        for (int i = 0; i < wrappedSyncedLyrics.size(); i++) {
-            if (wrappedSyncedLyrics.get(i).sourceIndex() == sourceIndex) return i;
-        }
-        return Math.max(0, wrappedSyncedLyrics.size() - 1);
+        return LyricsTimelineIndex.firstWrappedLine(firstWrappedIndexBySource,
+                sourceIndex, wrappedSyncedLyrics.size());
     }
 
     private static int currentSyncedLyricIndex(SpotifyClient.Lyrics lyrics, long progressMs) {
-        if (lyrics == null || lyrics.syncedLines().isEmpty()) return -1;
-        List<SpotifyClient.LyricLine> lines = lyrics.syncedLines();
-        int active = -1;
-        for (int i = 0; i < lines.size(); i++) {
-            if (lines.get(i).timeMs() <= progressMs) active = i;
-            else break;
-        }
-        return active;
+        return lyrics == null ? -1 : LyricsTimelineIndex.activeLine(lyrics.syncedLines(), progressMs);
     }
 
     private static void paintNowPlayingCoverPartial(Graphics2D g, SpotifyClient.Snapshot s) {
@@ -2985,7 +2996,8 @@ public final class WorldPanel {
 
     private static String formatTime(long ms) {
         long seconds = Math.max(0, ms) / 1000;
-        return String.format("%d:%02d", seconds / 60, seconds % 60);
+        long remainder = seconds % 60;
+        return (seconds / 60) + (remainder < 10 ? ":0" : ":") + remainder;
     }
 
     private static String titleForInactive(SpotifyClient.Snapshot s) {

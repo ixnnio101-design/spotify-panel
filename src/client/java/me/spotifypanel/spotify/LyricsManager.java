@@ -43,6 +43,16 @@ public final class LyricsManager {
     private static final long LYRICS_MAX_SEARCH_MS = 8_000L;
     private static final long LYRICS_FAST_PASS_TIMEOUT_MS = 3_000L;
     private static final long LYRICS_PROVIDER_TIMEOUT_MS = 6_500L;
+    private static final Pattern LRC_TIMESTAMP_PATTERN = Pattern.compile("\\[(\\d{1,2}):(\\d{2})(?:[.:](\\d{1,3}))?\\]");
+    private static final Pattern TTML_CLOCK_PATTERN = Pattern.compile("^(?:(\\d+):)?(\\d{2}):(\\d{2})(?:\\.(\\d+))?$");
+    private static final Pattern TTML_OFFSET_PATTERN = Pattern.compile("^([0-9]+(?:\\.[0-9]+)?)(ms|s|m|h)$", Pattern.CASE_INSENSITIVE);
+    private static final Pattern LRC_METADATA_TAG_PATTERN = Pattern.compile("(?i)\\[([a-z]+):([^\\]]*)\\]");
+    private static final Pattern WHITESPACE_PATTERN = Pattern.compile("\\s+");
+    private static final Pattern DIACRITIC_PATTERN = Pattern.compile("\\p{M}+");
+    private static final Pattern FEATURE_SUFFIX_PATTERN = Pattern.compile("\\b(?:feat(?:uring)?|ft)\\.?\\s+.*$");
+    private static final Pattern NON_ALPHANUMERIC_PATTERN = Pattern.compile("[^\\p{L}\\p{N}]+");
+    private static final Pattern ARTIST_SEPARATOR_PATTERN = Pattern.compile("[,&;/]+");
+    private static final Pattern LRC_LINE_BREAK_PATTERN = Pattern.compile("\\n");
     private final ExecutorService lyricsExecutor = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "spotifypanel-lyrics-coordinator");
         t.setDaemon(true);
@@ -63,6 +73,9 @@ public final class LyricsManager {
     private static final long MAX_CACHED_LYRICS_BYTES = 8L * 1024L * 1024L;
     private final BoundedLruCache<String, Lyrics> lyricsRamCache = new BoundedLruCache<>(
             MAX_CACHED_LYRICS_TRACKS, MAX_CACHED_LYRICS_BYTES, LyricsManager::estimateLyricsWeight);
+    // Briefly memoize misses/instrumental results so revisiting a track does not fan out
+    // to all remote providers again. Explicit resume retries bypass this cache.
+    private final LyricsLookupCache recentLookupCache = new LyricsLookupCache();
 
     // Provider cooldowns are shared across track changes; honor Retry-After per service.
     private volatile long liriqoCooldownUntilMs;
@@ -133,10 +146,21 @@ public final class LyricsManager {
         // A found result in the bounded RAM cache is displayed without any network request.
         Lyrics cached = lyricsRamCache.get(uri);
         if (cached != null && isCacheableLyrics(cached)) {
+            recentLookupCache.remove(uri);
             lyrics = cached;
             LOG.debug("Using cached synced lyrics for {} ({} timed lines)",
                     track.title(), cached.syncedLines().size());
             return;
+        }
+        if (!improvedIsrc) {
+            Lyrics recent = recentLookupCache.get(uri, System.currentTimeMillis());
+            if (recent != null) {
+                lyrics = recent;
+                LOG.debug("Using recent cached lyrics lookup for {} ({})", track.title(), recent.status());
+                return;
+            }
+        } else {
+            recentLookupCache.remove(uri);
         }
         submitLyricsLookup(track, requestId);
     }
@@ -151,6 +175,7 @@ public final class LyricsManager {
         long requestId = lyricsRequestSequence.incrementAndGet();
         lyricsRequestedUri = track.uri();
         lyricsRequestedIsrc = track.isrc() == null ? "" : track.isrc().trim();
+        recentLookupCache.remove(track.uri());
         submitLyricsLookup(track, requestId);
     }
 
@@ -164,11 +189,14 @@ public final class LyricsManager {
         try {
             lyricsFuture = lyricsExecutor.submit(() -> {
                 if (requestId != lyricsRequestSequence.get()) return;
-                Lyrics result = fetchLyrics(track, requestId);
+                Lyrics result = fetchLyrics(track);
                 if (requestId != lyricsRequestSequence.get() || !isLyricsTrackCurrent(uri)) return;
 
                 if (isCacheableLyrics(result)) {
                     lyricsRamCache.put(uri, result);
+                    recentLookupCache.remove(uri);
+                } else {
+                    recentLookupCache.put(result, System.currentTimeMillis());
                 }
                 lyrics = result;
                 lyricsFuture = null;
@@ -182,7 +210,7 @@ public final class LyricsManager {
         }
     }
 
-    private Lyrics fetchLyrics(Track track, long requestId) {
+    private Lyrics fetchLyrics(Track track) {
         String uri = track.uri();
         String title = track.title() == null ? "" : track.title().trim();
         String artists = track.artists() == null ? "" : track.artists().trim();
@@ -496,10 +524,9 @@ public final class LyricsManager {
 
     private static LrcResult parseLrc(String lrc) {
         if (lrc == null || lrc.isBlank()) return new LrcResult(List.of());
-        Pattern timestamp = Pattern.compile("\\[(\\d{1,2}):(\\d{2})(?:[.:](\\d{1,3}))?\\]");
         List<LyricLine> timed = new ArrayList<>();
-        for (String raw : lrc.replace("\r", "").split("\n")) {
-            Matcher matcher = timestamp.matcher(raw);
+        for (String raw : LRC_LINE_BREAK_PATTERN.split(lrc.replace("\r", ""))) {
+            Matcher matcher = LRC_TIMESTAMP_PATTERN.matcher(raw);
             List<Long> times = new ArrayList<>();
             int lastEnd = -1;
             while (matcher.find()) {
@@ -552,7 +579,7 @@ public final class LyricsManager {
             List<LyricLine> timed = new ArrayList<>();
             for (int i = 0; i < paragraphs.getLength(); i++) {
                 if (!(paragraphs.item(i) instanceof Element paragraph)) continue;
-                String lineText = paragraph.getTextContent().replaceAll("\\s+", " ").trim();
+                String lineText = WHITESPACE_PATTERN.matcher(paragraph.getTextContent()).replaceAll(" ").trim();
                 if (lineText.isEmpty()) continue;
 
                 long startMs = parseTtmlTimestamp(paragraph.getAttribute("begin"));
@@ -573,7 +600,7 @@ public final class LyricsManager {
                 if (spans.getLength() == 0) spans = document.getElementsByTagName("span");
                 for (int i = 0; i < spans.getLength(); i++) {
                     if (!(spans.item(i) instanceof Element span)) continue;
-                    String lineText = span.getTextContent().replaceAll("\\s+", " ").trim();
+                    String lineText = WHITESPACE_PATTERN.matcher(span.getTextContent()).replaceAll(" ").trim();
                     long startMs = parseTtmlTimestamp(span.getAttribute("begin"));
                     if (!lineText.isEmpty() && startMs >= 0L) {
                         timed.add(new LyricLine(startMs, lineText));
@@ -593,8 +620,7 @@ public final class LyricsManager {
         if (value == null || value.isBlank()) return -1L;
         String timestamp = value.trim();
 
-        Matcher clock = Pattern.compile("^(?:(\\d+):)?(\\d{2}):(\\d{2})(?:\\.(\\d+))?$")
-                .matcher(timestamp);
+        Matcher clock = TTML_CLOCK_PATTERN.matcher(timestamp);
         try {
             if (clock.matches()) {
                 long hours = clock.group(1) == null ? 0L : Long.parseLong(clock.group(1));
@@ -608,8 +634,7 @@ public final class LyricsManager {
                 return ((hours * 60L + minutes) * 60L + seconds) * 1_000L + fractionMs;
             }
 
-            Matcher offset = Pattern.compile("^([0-9]+(?:\\.[0-9]+)?)(ms|s|m|h)$",
-                    Pattern.CASE_INSENSITIVE).matcher(timestamp);
+            Matcher offset = TTML_OFFSET_PATTERN.matcher(timestamp);
             if (offset.matches()) {
                 double amount = Double.parseDouble(offset.group(1));
                 double multiplier = switch (offset.group(2).toLowerCase(java.util.Locale.ROOT)) {
@@ -902,8 +927,11 @@ public final class LyricsManager {
 
     private static String extractLrcTag(String lrc, String tag) {
         if (lrc == null || lrc.isBlank()) return "";
-        Matcher matcher = Pattern.compile("(?i)\\[" + Pattern.quote(tag) + ":([^\\]]*)\\]").matcher(lrc);
-        return matcher.find() ? matcher.group(1).trim() : "";
+        Matcher matcher = LRC_METADATA_TAG_PATTERN.matcher(lrc);
+        while (matcher.find()) {
+            if (tag.equalsIgnoreCase(matcher.group(1))) return matcher.group(2).trim();
+        }
+        return "";
     }
 
     private static boolean sameTrackTitle(String expected, String actual) {
@@ -921,8 +949,8 @@ public final class LyricsManager {
     }
 
     private static boolean sameTrackArtist(String expected, String actual) {
-        String[] expectedParts = expected.split("[,&;/]+");
-        String[] actualParts = actual.split("[,&;/]+");
+        String[] expectedParts = ARTIST_SEPARATOR_PATTERN.split(expected);
+        String[] actualParts = ARTIST_SEPARATOR_PATTERN.split(actual);
         for (String expectedPart : expectedParts) {
             Set<String> expectedForms = comparisonForms(expectedPart);
             for (String actualPart : actualParts) {
@@ -941,11 +969,11 @@ public final class LyricsManager {
     private static Set<String> comparisonForms(String value) {
         Set<String> forms = new HashSet<>();
         if (value == null || value.isBlank()) return forms;
-        String normalized = Normalizer.normalize(value.toLowerCase(java.util.Locale.ROOT),
-                Normalizer.Form.NFKD).replaceAll("\\p{M}+", "");
-        normalized = normalized.replaceAll("\\b(?:feat(?:uring)?|ft)\\.?\\s+.*$", " ");
-        normalized = normalized.replaceAll("[^\\p{L}\\p{N}]+", " ")
-                .trim().replaceAll("\\s+", " ");
+        String normalized = DIACRITIC_PATTERN.matcher(Normalizer.normalize(
+                value.toLowerCase(java.util.Locale.ROOT), Normalizer.Form.NFKD)).replaceAll("");
+        normalized = FEATURE_SUFFIX_PATTERN.matcher(normalized).replaceFirst(" ");
+        normalized = WHITESPACE_PATTERN.matcher(
+                NON_ALPHANUMERIC_PATTERN.matcher(normalized).replaceAll(" ").trim()).replaceAll(" ");
         if (!normalized.isEmpty()) {
             forms.add(normalized);
             String transliterated = transliterateCyrillic(normalized);
@@ -975,8 +1003,8 @@ public final class LyricsManager {
     }
 
     private static double tokenDiceSimilarity(String first, String second) {
-        Set<String> a = new HashSet<>(List.of(first.split(" ")));
-        Set<String> b = new HashSet<>(List.of(second.split(" ")));
+        Set<String> a = new HashSet<>(List.of(WHITESPACE_PATTERN.split(first)));
+        Set<String> b = new HashSet<>(List.of(WHITESPACE_PATTERN.split(second)));
         if (a.isEmpty() || b.isEmpty()) return 0d;
         int common = 0;
         for (String token : a) if (b.contains(token)) common++;
@@ -1015,7 +1043,7 @@ public final class LyricsManager {
  public boolean isRequestedUri(String uri){return uri!=null&&uri.equals(lyricsRequestedUri);}
  public void requestForTrack(Track track){requestLyricsForTrack(track);}
  public void retryOnResume(Track track){retryLyricsOnResume(track);}
- public void clearRamCache(){lyricsRamCache.clear();}
+ public void clearRamCache(){lyricsRamCache.clear();recentLookupCache.clear();}
  public int cachedTrackCount(){return lyricsRamCache.size();}
  public double cachedMegabytes(){return lyricsRamCache.currentWeight()/(1024.0*1024.0);}
  public int maxCachedTracks(){return MAX_CACHED_LYRICS_TRACKS;}
