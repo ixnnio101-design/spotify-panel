@@ -85,14 +85,9 @@ public final class WorldPanel {
     private static final double MODEL_WIDTH = 1.82 * 22.0 / 20.0;
     // Previous Y scale was 1.20 / 13.0 world units per Blockbench unit.
     // The new 14-unit body is therefore slightly shorter, matching the supplied geometry.
-    // The Blockbench file keeps the front layout; the renderer supplies depth and side faces.
+    // The panel keeps its original thin, layered Blockbench plane geometry.
     private static final double MODEL_Z_SCALE = MODEL_WIDTH / 22.0;
     private static final double MODEL_DEPTH_SCALE = MODEL_WIDTH / 22.0;
-    // The original Blockbench body was only a zero-depth plane. A rear extrusion
-    // gives the panel a visible side profile without changing its size or anchor.
-    private static final double MAIN_BODY_DEPTH = 1.65;
-    private static final double UI_FRAME_FRONT_X = -0.62;
-    private static final double UI_FRAME_BACK_X = -0.08;
     private static final double MODEL_Y_SCALE = 1.20 / 13.0;
     private static final double MODEL_HEIGHT = MODEL_Y_SCALE * 14.0;
     private static final double MODEL_OVERLAY_X = -0.28;
@@ -692,19 +687,6 @@ public final class WorldPanel {
                     iconColors[0], iconColors[1]);
             drawModelPart(material, matrix, cx, centerY, cz, wx, wz, nx, nz, iconPart);
         }
-
-        // Add shallow 3D edge profiles to the major Spotify regions. The cached UI
-        // remains a single texture, keeping its text and mouse coordinates unchanged.
-        drawUiDepthFrame(material, matrix, cx, centerY, cz, wx, wz, nx, nz,
-                sidebarRect(), 0xFF26372D);
-        drawUiDepthFrame(material, matrix, cx, centerY, cz, wx, wz, nx, nz,
-                contentRect(), 0xFF304137);
-        drawUiDepthFrame(material, matrix, cx, centerY, cz, wx, wz, nx, nz,
-                nowPlayingRect(), 0xFF34483A);
-        UiRect bottomPlayer = new UiRect(px(-10.8), py(2.4),
-                px(10.8) - px(-10.8), py(0.0) - py(2.4));
-        drawUiDepthFrame(material, matrix, cx, centerY, cz, wx, wz, nx, nz,
-                bottomPlayer, 0xFF28382E);
 
         // A transparent live-information layer is mapped to the model's front surface, not screen coordinates.
         drawOverlay(context, matrix, cx, centerY, cz, wx, wz, nx, nz);
@@ -2473,91 +2455,17 @@ public final class WorldPanel {
     private static void drawModelPart(VertexConsumer vc, Matrix4f matrix,
                                       double cx, double cy, double cz, double wx, double wz, double nx, double nz,
                                       ModelPart part) {
-        double frontX = Math.min(part.x0(), part.x1());
-        double depth = part.name().equals("main_body") ? MAIN_BODY_DEPTH
-                : switch (part.name()) {
-                    case "playback_list_corpus", "body_tracks_from_the_playlist",
-                         "playlist_info", "corpus_info_songs", "corpus_of_songs",
-                         "search_corpus" -> 0.34;
-                    default -> 0.18;
-                };
-        double backX = frontX + depth;
-
-        Vec3d frontBottomLeft = modelPoint(frontX, part.y0(), part.z0(), cx, cy, cz, wx, wz, nx, nz);
-        Vec3d frontBottomRight = modelPoint(frontX, part.y0(), part.z1(), cx, cy, cz, wx, wz, nx, nz);
-        Vec3d frontTopRight = modelPoint(frontX, part.y1(), part.z1(), cx, cy, cz, wx, wz, nx, nz);
-        Vec3d frontTopLeft = modelPoint(frontX, part.y1(), part.z0(), cx, cy, cz, wx, wz, nx, nz);
-
-        Vec3d backBottomLeft = modelPoint(backX, part.y0(), part.z0(), cx, cy, cz, wx, wz, nx, nz);
-        Vec3d backBottomRight = modelPoint(backX, part.y0(), part.z1(), cx, cy, cz, wx, wz, nx, nz);
-        Vec3d backTopRight = modelPoint(backX, part.y1(), part.z1(), cx, cy, cz, wx, wz, nx, nz);
-        Vec3d backTopLeft = modelPoint(backX, part.y1(), part.z0(), cx, cy, cz, wx, wz, nx, nz);
-
-        double upX = panelUpX, upY = panelUpY, upZ = panelUpZ;
-        int side = part.sideColor();
-
-        drawMaterialQuad(vc, matrix, frontBottomLeft, frontBottomRight,
-                frontTopRight, frontTopLeft, part.frontColor(), nx, panelNormalY, nz);
-        drawMaterialQuad(vc, matrix, backBottomLeft, backTopLeft,
-                backTopRight, backBottomRight, shadeColor(side, 0.36),
-                -nx, -panelNormalY, -nz);
-
-        // Real side faces and deliberately different tones make the depth readable
-        // even in evenly lit scenes and when the panel is seen at an oblique angle.
-        drawMaterialQuad(vc, matrix, frontBottomLeft, backBottomLeft,
-                backTopLeft, frontTopLeft, shadeColor(side, 0.68), -wx, 0, -wz);
-        drawMaterialQuad(vc, matrix, frontBottomRight, frontTopRight,
-                backTopRight, backBottomRight, shadeColor(side, 0.48), wx, 0, wz);
-        drawMaterialQuad(vc, matrix, frontTopLeft, backTopLeft,
-                backTopRight, frontTopRight, shadeColor(side, 0.86), upX, upY, upZ);
-        drawMaterialQuad(vc, matrix, frontBottomLeft, frontBottomRight,
-                backBottomRight, backBottomLeft, shadeColor(side, 0.32), -upX, -upY, -upZ);
-    }
-
-    private static int shadeColor(int argb, double amount) {
-        double factor = Math.max(0.0, Math.min(1.0, amount));
-        int alpha = (argb >>> 24) & 255;
-        int red = (int) Math.round(((argb >>> 16) & 255) * factor);
-        int green = (int) Math.round(((argb >>> 8) & 255) * factor);
-        int blue = (int) Math.round((argb & 255) * factor);
-        return (alpha << 24) | (red << 16) | (green << 8) | blue;
-    }
-
-    /**
-     * Adds open-sided raised edges around UI regions. The cached UI remains a
-     * single front-facing texture; these world-space walls are visible from oblique
-     * angles and do not cover text, artwork, or mouse-hit coordinates.
-     */
-    private static void drawUiDepthFrame(VertexConsumer vc, Matrix4f matrix,
-                                         double cx, double cy, double cz,
-                                         double wx, double wz, double nx, double nz,
-                                         UiRect rect, int baseColor) {
-        if (rect == null || rect.width() <= 0 || rect.height() <= 0) return;
-
-        double z0 = ((double) rect.x() / UI_W) * 22.0 - 11.0;
-        double z1 = ((double) rect.right() / UI_W) * 22.0 - 11.0;
-        double topY = 14.0 - ((double) rect.y() / UI_H) * 14.0;
-        double bottomY = 14.0 - ((double) rect.bottom() / UI_H) * 14.0;
-        double frontX = UI_FRAME_FRONT_X;
-        double backX = UI_FRAME_BACK_X;
-
-        Vec3d frontTopZ0 = modelPoint(frontX, topY, z0, cx, cy, cz, wx, wz, nx, nz);
-        Vec3d frontTopZ1 = modelPoint(frontX, topY, z1, cx, cy, cz, wx, wz, nx, nz);
-        Vec3d frontBottomZ0 = modelPoint(frontX, bottomY, z0, cx, cy, cz, wx, wz, nx, nz);
-        Vec3d frontBottomZ1 = modelPoint(frontX, bottomY, z1, cx, cy, cz, wx, wz, nx, nz);
-        Vec3d backTopZ0 = modelPoint(backX, topY, z0, cx, cy, cz, wx, wz, nx, nz);
-        Vec3d backTopZ1 = modelPoint(backX, topY, z1, cx, cy, cz, wx, wz, nx, nz);
-        Vec3d backBottomZ0 = modelPoint(backX, bottomY, z0, cx, cy, cz, wx, wz, nx, nz);
-        Vec3d backBottomZ1 = modelPoint(backX, bottomY, z1, cx, cy, cz, wx, wz, nx, nz);
-
-        drawMaterialQuad(vc, matrix, frontTopZ0, backTopZ0, backTopZ1, frontTopZ1,
-                shadeColor(baseColor, 0.88), panelUpX, panelUpY, panelUpZ);
-        drawMaterialQuad(vc, matrix, frontBottomZ1, backBottomZ1, backBottomZ0, frontBottomZ0,
-                shadeColor(baseColor, 0.40), -panelUpX, -panelUpY, -panelUpZ);
-        drawMaterialQuad(vc, matrix, frontTopZ0, backTopZ0, backBottomZ0, frontBottomZ0,
-                shadeColor(baseColor, 0.68), -wx, 0, -wz);
-        drawMaterialQuad(vc, matrix, frontBottomZ1, backBottomZ1, backTopZ1, frontTopZ1,
-                shadeColor(baseColor, 0.50), wx, 0, wz);
+        // Blockbench elements in this design are single planes. Use their original X position
+        // as a world-space layer offset and draw one face only—never extrude them into cuboids.
+        double planeX = (part.x0() + part.x1()) * 0.5;
+        Vec3d bottomLeft = modelPoint(planeX, part.y0(), part.z0(), cx, cy, cz, wx, wz, nx, nz);
+        Vec3d bottomRight = modelPoint(planeX, part.y0(), part.z1(), cx, cy, cz, wx, wz, nx, nz);
+        Vec3d topRight = modelPoint(planeX, part.y1(), part.z1(), cx, cy, cz, wx, wz, nx, nz);
+        Vec3d topLeft = modelPoint(planeX, part.y1(), part.z0(), cx, cy, cz, wx, wz, nx, nz);
+        // Correct vertical-plane normal plus full-bright lightmap keeps the surface
+        // consistently lit while the player's body turns.
+        drawMaterialQuad(vc, matrix, bottomLeft, bottomRight, topRight, topLeft,
+                part.frontColor(), nx, 0, nz);
     }
 
     private static Vec3d modelPoint(double localX, double localY, double localZ,
@@ -2590,7 +2498,7 @@ public final class WorldPanel {
                 .texture(u, v)
                 .overlay(OverlayTexture.DEFAULT_UV)
                 .light(FULL_BRIGHT)
-                .normal((float) nx, (float) ny, (float) nz);
+                .normal(0.0f, 1.0f, 0.0f);
     }
 
     private static void drawOverlay(WorldRenderContext context, Matrix4f matrix,
