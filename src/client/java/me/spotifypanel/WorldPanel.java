@@ -2048,8 +2048,7 @@ public final class WorldPanel {
     private static void paintTrackTable(Graphics2D g, SpotifyClient.Snapshot snapshot,
                                         List<SpotifyClient.Item> items, SpotifyClient.LibraryEntry selected) {
         int x0 = px(-9.4), x1 = px(5.2), y0 = py(9.2), y1 = py(2.4);
-        fillVerticalSurfaceGradient(g, x0, y0, x1 - x0, y1 - y0,
-                new Color(15, 22, 17, 250), new Color(7, 11, 8, 250));
+        fillLinkedPanelGradient(g, x0, y0, x1 - x0, y1 - y0);
         g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 13));
         g.setColor(new Color(248, 250, 248));
         drawUiText(g, "#", x0 + 14, y0 + 22, g.getColor());
@@ -2159,11 +2158,14 @@ public final class WorldPanel {
     private static void paintNowPlaying(Graphics2D g, SpotifyClient.Snapshot s) {
         int x0 = nowPlayingCardX0(), x1 = nowPlayingCardX1();
         int y0 = py(12.7), y1 = py(2.4);
-        fillVerticalSurfaceGradient(g, x0, y0, x1 - x0, y1 - y0,
-                new Color(16, 24, 18, 248), new Color(6, 9, 7, 248));
+        fillLinkedPanelGradient(g, x0, y0, x1 - x0, y1 - y0);
         paintPixelFrame(g, x0, y0, x1 - x0, y1 - y0, new Color(255, 255, 255, 25), 1, 8);
-        g.setColor(new Color(30, 215, 96, 120));
-        g.fillRect(x0 + 8, y0 + 8, 14, 2);
+        java.awt.Paint previousAccentPaint = g.getPaint();
+        g.setPaint(new java.awt.GradientPaint(
+                x0 + 8, y0 + 9, new Color(88, 151, 105, 82),
+                x0 + 54, y0 + 9, new Color(88, 151, 105, 0)));
+        g.fillRect(x0 + 8, y0 + 8, 46, 2);
+        g.setPaint(previousAccentPaint);
 
         int coverX = nowPlayingCoverX(), coverY = nowPlayingCoverY(), coverSize = nowPlayingCoverSize();
         int[] cover = s.track() == null ? null : SpotifyPanelMod.spotify.pixels(s.track().coverUrl(), 128);
@@ -2198,8 +2200,7 @@ public final class WorldPanel {
                                                       SpotifyClient.Lyrics lyrics) {
         ensureLyricsLayout(lyrics);
         UiRect rect = nowPlayingLyricsRect();
-        fillVerticalSurfaceGradient(g, rect.x(), rect.y(), rect.width(), rect.height(),
-                new Color(9, 16, 16, 246), new Color(4, 8, 10, 246));
+        fillLinkedPanelGradient(g, rect.x(), rect.y(), rect.width(), rect.height());
         // Keep the lyrics card distinct without boxing it in bright Spotify green.
         g.setColor(new Color(120, 151, 132, 112));
         g.setStroke(new BasicStroke(1.0f));
@@ -2444,11 +2445,20 @@ public final class WorldPanel {
 
     private static void paintBottomPlayer(Graphics2D g, SpotifyClient.Snapshot s) {
         int x0 = px(-10.8), x1 = px(10.8), y0 = py(2.3), y1 = py(0.2);
-        fillVerticalSurfaceGradient(g, x0, y0, x1 - x0, y1 - y0,
-                new Color(13, 20, 15, 250), new Color(4, 7, 5, 250));
-        paintPixelFrame(g, x0, y0, x1 - x0, y1 - y0, new Color(30, 215, 96, 125), 1, 10);
-        g.setColor(new Color(30, 215, 96, 170));
-        g.fillRect(x0 + 10, y0 + 1, x1 - x0 - 20, 2);
+        fillLinkedPanelGradient(g, x0, y0, x1 - x0, y1 - y0);
+        paintPixelFrame(g, x0, y0, x1 - x0, y1 - y0, new Color(112, 150, 122, 54), 1, 10);
+        java.awt.Paint previousAccentPaint = g.getPaint();
+        g.setPaint(new java.awt.LinearGradientPaint(
+                new java.awt.geom.Point2D.Float(x0 + 10, y0 + 1),
+                new java.awt.geom.Point2D.Float(x1 - 10, y0 + 1),
+                new float[]{0.0f, 0.5f, 1.0f},
+                new Color[]{
+                        new Color(84, 142, 99, 0),
+                        new Color(84, 142, 99, 58),
+                        new Color(84, 142, 99, 0)
+                }));
+        g.fillRect(x0 + 10, y0 + 1, x1 - x0 - 20, 1);
+        g.setPaint(previousAccentPaint);
 
         int leftCover = px(-10.4), leftY = y0 + 12;
         int[] cover = s.track() == null ? null : SpotifyPanelMod.spotify.pixels(s.track().coverUrl(), 48);
@@ -3224,6 +3234,30 @@ public final class WorldPanel {
         g.fillRect(x + 2, y + h - thickness - 2, Math.max(0, corner - 2), thickness);
         g.fillRect(x + w - corner, y + h - thickness - 2, Math.max(0, corner - 2), thickness);
         g.setColor(old);
+    }
+
+    /**
+     * A single world-space color ramp is shared by the library, now-playing card,
+     * lyrics surface and bottom player. Because it is anchored to the same absolute
+     * UI Y coordinates, adjacent surfaces meet without a visible gradient reset.
+     */
+    private static void fillLinkedPanelGradient(Graphics2D g, int x, int y, int w, int h) {
+        if (w <= 0 || h <= 0) return;
+        java.awt.Paint previous = g.getPaint();
+        float gradientTop = py(12.7);
+        float gradientBottom = py(0.2);
+        g.setPaint(new java.awt.LinearGradientPaint(
+                new java.awt.geom.Point2D.Float(0.0f, gradientTop),
+                new java.awt.geom.Point2D.Float(0.0f, gradientBottom),
+                new float[]{0.0f, 0.42f, 0.78f, 1.0f},
+                new Color[]{
+                        new Color(15, 22, 17, 248),
+                        new Color(11, 16, 12, 249),
+                        new Color(7, 11, 8, 250),
+                        new Color(4, 7, 5, 250)
+                }));
+        g.fillRect(x, y, w, h);
+        g.setPaint(previous);
     }
 
     private static void fillVerticalSurfaceGradient(Graphics2D g, int x, int y, int w, int h,
