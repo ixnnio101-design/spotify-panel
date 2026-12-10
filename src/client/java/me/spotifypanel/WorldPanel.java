@@ -85,7 +85,7 @@ public final class WorldPanel {
     private static final double MODEL_WIDTH = 1.82 * 22.0 / 20.0;
     // Previous Y scale was 1.20 / 13.0 world units per Blockbench unit.
     // The new 14-unit body is therefore slightly shorter, matching the supplied geometry.
-    // The model is intentionally a thin, layered plane, not a set of extruded boxes.
+    // The Blockbench file keeps the front layout; the renderer supplies depth and side faces.
     private static final double MODEL_Z_SCALE = MODEL_WIDTH / 22.0;
     private static final double MODEL_DEPTH_SCALE = MODEL_WIDTH / 22.0;
     // The original Blockbench body was only a zero-depth plane. A rear extrusion
@@ -1743,10 +1743,10 @@ public final class WorldPanel {
             int y = startY + (int) Math.round((i - fraction) * rowH);
             boolean playing = !playingUri.isEmpty() && playingUri.equals(item.uri());
             if (playing) {
-                g.setColor(new Color(30, 215, 96, 42));
+                g.setColor(new Color(30, 215, 96, 28));
                 g.fillRect(x0 + 7, y, x1 - x0 - 14, rowH - 1);
-                g.setColor(new Color(30, 215, 96, 210));
-                g.fillRect(x0 + 7, y, 4, rowH - 1);
+                g.setColor(new Color(30, 215, 96, 185));
+                g.fillRect(x0 + 7, y, 3, rowH - 1);
             }
 
             int baseline = y + 25;
@@ -1788,7 +1788,7 @@ public final class WorldPanel {
         int left = px(-10.8), right = px(-9.6), top = py(12.7), bottom = py(2.4);
         g.setColor(new Color(5, 9, 7, 250));
         g.fillRect(left, top, right - left, bottom - top);
-        paintPixelFrame(g, left, top, right - left, bottom - top, new Color(30, 215, 96, 175), 2, 7);
+        paintPixelFrame(g, left, top, right - left, bottom - top, new Color(210, 230, 216, 42), 1, 7);
         g.setColor(new Color(255, 255, 255, 18));
         g.fillRect(left + 5, top + 5, 3, 3);
         g.fillRect(right - 8, bottom - 8, 3, 3);
@@ -1859,8 +1859,8 @@ public final class WorldPanel {
         int coverY = y0 + (y1 - y0 - coverSize) / 2;
         int[] cover = selected == null ? null : SpotifyPanelMod.spotify.pixels(selected.coverUrl(), 128);
         drawCover(g, cover, 128, coverX, coverY, coverSize);
-        g.setColor(new Color(30, 215, 96, 220));
-        g.setStroke(new BasicStroke(2.5f));
+        g.setColor(new Color(235, 246, 238, 76));
+        g.setStroke(new BasicStroke(1.0f));
         g.drawRect(coverX, coverY, coverSize, coverSize);
 
         int textX = coverX + coverSize + 16;
