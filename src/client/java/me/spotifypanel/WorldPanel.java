@@ -256,6 +256,8 @@ public final class WorldPanel {
     private static boolean progressVisualInitialized;
     private static String displayedProgressTrackUri = "";
     private static final Map<String, Double> playingHighlightAlpha = new HashMap<>();
+    private static final TrackUriMembershipCache<SpotifyClient.Item> TRACK_URI_LOOKUP =
+            new TrackUriMembershipCache<>();
     // Debounce playback URI changes: brief empty/stale API snapshots during track transitions
     // must not make the green playing-row highlight flicker or disappear.
     private static String stablePlayingTrackUri = "";
@@ -953,15 +955,10 @@ public final class WorldPanel {
         // away and making it pop back in when the same list finishes loading.
         String playingUri = !optimisticUri.isEmpty() ? optimisticUri : stablePlayingTrackUri;
         if (items != null) {
-            boolean playingTrackVisible = false;
-            if (!playingUri.isEmpty()) {
-                for (SpotifyClient.Item item : items) {
-                    if (playingUri.equals(item.uri())) {
-                        playingTrackVisible = true;
-                        break;
-                    }
-                }
-            }
+            // Library lists are immutable snapshots. The lookup is repeated only when
+            // either the list instance or the playing URI changes, not on every frame.
+            boolean playingTrackVisible =
+                    TRACK_URI_LOOKUP.contains(items, playingUri, SpotifyClient.Item::uri);
             // Start with a faint visible accent on the exact frame the now-playing
             // snapshot changes, then finish the fade quickly. This keeps the row and
             // the cover/title update visually in sync instead of making the highlight lag.

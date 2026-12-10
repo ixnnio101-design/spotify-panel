@@ -11,8 +11,6 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
 import java.util.Locale;
-import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -23,15 +21,26 @@ public final class SpotifyApi {
     private static final long RATE_LIMIT_MAX_COOLDOWN_MS = 5 * 60_000L;
     private static final long QUOTA_FALLBACK_COOLDOWN_MS = TimeUnit.HOURS.toMillis(24);
     private static final long QUOTA_MAX_COOLDOWN_MS = TimeUnit.DAYS.toMillis(7);
+    private static final int MAX_LIBRARY_HTTP_CACHE_ENTRIES = 1_000;
+    private static final long MAX_LIBRARY_HTTP_CACHE_BYTES = 96L * 1024L * 1024L;
 
     private record CachedGet(HttpResponse<String> response, String etag, long expiresAtMs) {}
     private final SpotifyAuth auth;
-    private final Map<String, CachedGet> libraryHttpCache = new ConcurrentHashMap<>();
+    private final BoundedLruCache<String, CachedGet> libraryHttpCache = new BoundedLruCache<>(
+            MAX_LIBRARY_HTTP_CACHE_ENTRIES, MAX_LIBRARY_HTTP_CACHE_BYTES, SpotifyApi::cachedResponseWeight);
     private volatile long rateLimitCooldownUntilMs;
     private volatile long quotaCooldownUntilMs;
     private volatile long retryAfterMs;
 
     public SpotifyApi(SpotifyAuth auth) { this.auth = auth; }
+
+    /** Approximate retained heap: response text plus headers/key bookkeeping overhead. */
+    private static long cachedResponseWeight(CachedGet cached) {
+        String body = cached.response().body();
+        long bodyBytes = body == null ? 0L : (long) body.length() * Character.BYTES;
+        long etagBytes = cached.etag() == null ? 0L : (long) cached.etag().length() * Character.BYTES;
+        return 1_024L + bodyBytes + etagBytes;
+    }
 
     /** Sends one Spotify request. All endpoints share the same cooldown. */
     public HttpResponse<String> send(String method, String path, String jsonBody)
@@ -46,6 +55,12 @@ public final class SpotifyApi {
         boolean cacheableGet = "GET".equalsIgnoreCase(method) && isLibraryCacheablePath(path);
         CachedGet cached = cacheableGet ? libraryHttpCache.get(cacheKey) : null;
         if (cached != null && nowMs < cached.expiresAtMs()) return cached.response();
+        // Expired entries without validators can never be reused; remove them now.
+        // Entries with an ETag stay available for a conditional revalidation request.
+        if (cached != null && cached.etag().isEmpty()) {
+            libraryHttpCache.remove(cacheKey);
+            cached = null;
+        }
 
         HttpRequest.Builder request = HttpRequest.newBuilder(URI.create("https://api.spotify.com/v1" + path))
                 .header("Authorization", "Bearer " + auth.accessToken())
@@ -114,7 +129,7 @@ public final class SpotifyApi {
     public void invalidatePlaylistItems(String playlistId) {
         if (playlistId == null || playlistId.isEmpty()) return;
         String prefix = "GET /playlists/" + playlistId + "/items";
-        libraryHttpCache.keySet().removeIf(key -> key.startsWith(prefix));
+        libraryHttpCache.removeIf(key -> key.startsWith(prefix));
     }
 
     private static boolean isLibraryCacheablePath(String path) {

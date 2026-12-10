@@ -2,6 +2,7 @@ package me.spotifypanel.spotify;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.function.Predicate;
 import java.util.function.ToLongFunction;
 
 /** Thread-safe access-ordered cache with a strict approximate memory-weight limit. */
@@ -66,6 +67,17 @@ final class BoundedLruCache<K, V> {
         V removed = entries.remove(key);
         if (removed != null) currentWeight -= weightOf(removed);
         return removed;
+    }
+
+    synchronized void removeIf(Predicate<? super K> predicate) {
+        var iterator = entries.entrySet().iterator();
+        while (iterator.hasNext()) {
+            Map.Entry<K, V> entry = iterator.next();
+            if (predicate.test(entry.getKey())) {
+                currentWeight -= weightOf(entry.getValue());
+                iterator.remove();
+            }
+        }
     }
 
     synchronized void clear() {
