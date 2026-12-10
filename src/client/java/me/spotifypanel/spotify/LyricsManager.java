@@ -684,6 +684,10 @@ public final class LyricsManager {
     private Lyrics fetchLyricsFromLiriQo(String uri, String title, String artist,
                                          String album, long durationSeconds, String isrc,
                                          boolean fullSearch) throws Exception {
+        if (liriqoCooldownUntilMs > System.currentTimeMillis()) {
+            return new Lyrics(uri, LyricsStatus.ERROR, false, List.of(), List.of(),
+                    "LiriQo временно ограничил запросы. Повтори позже");
+        }
         String query = "title=" + encodeQuery(title)
                 + "&artist=" + encodeQuery(artist)
                 + "&duration=" + durationSeconds;
