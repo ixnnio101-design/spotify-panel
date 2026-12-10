@@ -101,9 +101,12 @@ public final class WorldPanel {
     private static final Identifier MATERIAL_TEXTURE_ID = Identifier.of("spotify-panel", "textures/misc/panel_material.png");
     private static final Identifier OVERLAY_TEXTURE_ID = Identifier.of("spotify-panel", "dynamic/model_overlay");
     private static final Identifier DEPTH_SHADOW_TEXTURE_ID = Identifier.of("spotify-panel", "dynamic/panel_depth_shadow");
+    private static final Identifier AMBIENT_GLOW_TEXTURE_ID = Identifier.of("spotify-panel", "dynamic/panel_ambient_glow");
     private static NativeImageBackedTexture overlayTexture;
     private static NativeImageBackedTexture depthShadowTexture;
+    private static NativeImageBackedTexture ambientGlowTexture;
     private static boolean depthShadowInitialized;
+    private static boolean ambientGlowInitialized;
     // Library snapshots are immutable, so the key index only needs rebuilding when the list instance changes.
     private static List<SpotifyClient.LibraryEntry> indexedLibraryRef;
     private static Map<String, SpotifyClient.LibraryEntry> indexedLibraryByKey = Map.of();
@@ -247,6 +250,11 @@ public final class WorldPanel {
     private static boolean bodyYawInitialized;
     private static double smoothedBodyYaw;
     private static long lastBodyYawUpdateNs;
+    // A small positional spring prevents the panel from looking rigidly attached to
+    // the player while keeping its anchor stable enough for interaction.
+    private static boolean followPositionInitialized;
+    private static double smoothedFollowX, smoothedFollowY, smoothedFollowZ;
+    private static long lastFollowPositionNs;
     private static final int DRAG_NONE = 0, DRAG_SEEK = 1, DRAG_VOLUME = 2;
     private static int dragMode = DRAG_NONE;
     private static long lastDragSeekMs = -1;
@@ -311,52 +319,25 @@ public final class WorldPanel {
     }
 
     private record OverlaySurface(UiRect region, double modelX) {}
+    private record ViewLighting(double facing, double side, double vertical) {}
 
-    // Depth is measured along the panel's front normal. Every level remains a single
-    // plane; only its position changes. The small offsets are intentional and do not
-    // create a body, bevel, or side faces.
-    private static final double DEPTH_SHADOW_LOCAL_X = -0.36;
-    private static final double CONTENT_LAYER_X = -0.52;
-    private static final double SIDEBAR_LAYER_X = -0.60;
-    private static final double BOTTOM_PLAYER_LAYER_X = -0.61;
-    private static final double NOW_PLAYING_LAYER_X = -0.70;
-    private static final double SEARCH_LAYER_X = -0.80;
-    private static final double BOTTOM_COVER_LAYER_X = -0.86;
-    private static final double NOW_PLAYING_COVER_LAYER_X = -1.02;
+    // Every visible group is still one flat quad. The depth offsets only separate
+    // planes; they never create a cuboid, bevel, extrusion, or side face.
+    private static final double DEPTH_SHADOW_LOCAL_X = -0.34;
+    private static final double AMBIENT_GLOW_LOCAL_X = 0.22;
+    private static final double CONTENT_LAYER_X = -0.50;
+    private static final double PLAYLIST_HEADER_LAYER_X = -0.66;
+    private static final double SIDEBAR_LAYER_X = -0.70;
+    private static final double BOTTOM_PLAYER_LAYER_X = -0.74;
+    private static final double NOW_PLAYING_LAYER_X = -0.82;
+    private static final double SEARCH_LAYER_X = -0.90;
+    private static final double PLAYLIST_COVER_LAYER_X = -0.98;
+    private static final double LYRICS_LAYER_X = -1.02;
+    private static final double BOTTOM_COVER_LAYER_X = -1.10;
+    private static final double NOW_PLAYING_COVER_LAYER_X = -1.14;
 
-    private static final OverlaySurface CONTENT_SURFACE =
-            new OverlaySurface(contentRect(), CONTENT_LAYER_X);
-    private static final OverlaySurface SIDEBAR_SURFACE =
-            new OverlaySurface(sidebarRect(), SIDEBAR_LAYER_X);
-    private static final OverlaySurface BOTTOM_PLAYER_SURFACE =
-            new OverlaySurface(bottomPlayerRect(), BOTTOM_PLAYER_LAYER_X);
-    private static final OverlaySurface NOW_PLAYING_SURFACE =
-            new OverlaySurface(nowPlayingRect(), NOW_PLAYING_LAYER_X);
-    private static final OverlaySurface SEARCH_SURFACE =
-            new OverlaySurface(searchBarRect(), SEARCH_LAYER_X);
-    private static final OverlaySurface NOW_PLAYING_COVER_SURFACE =
-            new OverlaySurface(nowPlayingCoverRect(), NOW_PLAYING_COVER_LAYER_X);
-    private static final OverlaySurface BOTTOM_COVER_SURFACE =
-            new OverlaySurface(bottomCoverRect(), BOTTOM_COVER_LAYER_X);
-
-    // Ordered from broad background surfaces to the small raised artwork surfaces.
-    private static final List<OverlaySurface> OVERLAY_SURFACES = List.of(
-            CONTENT_SURFACE,
-            SIDEBAR_SURFACE,
-            BOTTOM_PLAYER_SURFACE,
-            NOW_PLAYING_SURFACE,
-            SEARCH_SURFACE,
-            NOW_PLAYING_COVER_SURFACE,
-            BOTTOM_COVER_SURFACE
-    );
-
-    private static final List<OverlaySurface> SHADOW_SURFACES = List.of(
-            CONTENT_SURFACE,
-            SIDEBAR_SURFACE,
-            BOTTOM_PLAYER_SURFACE,
-            NOW_PLAYING_SURFACE,
-            SEARCH_SURFACE
-    );
+    private static final List<OverlaySurface> OVERLAY_SURFACES = createOverlaySurfaces();
+    private static final List<OverlaySurface> SHADOW_SURFACES = OVERLAY_SURFACES;
 
     public static void register() {
         if (!ENABLED) return;
@@ -371,6 +352,7 @@ public final class WorldPanel {
         if (SpotifyPanelMod.config == null || !SpotifyPanelMod.config.visible) return;
         beginPanelTransformTransition();
         interactionMode = !interactionMode;
+        if (!interactionMode) followPositionInitialized = false;
         if (interactionMode) {
             lockCapturePending = true;
             lockedPositionSet = false;
@@ -479,6 +461,7 @@ public final class WorldPanel {
             panelWasVisible = false;
             renderedTransformInitialized = false;
             panelTransformTransitionActive = false;
+            followPositionInitialized = false;
             crosshairOnPanel = false;
             if (SpotifyPanelMod.spotify != null) SpotifyPanelMod.spotify.setVisibleSelection(null);
             wasLeftDown = false;
@@ -525,6 +508,26 @@ public final class WorldPanel {
         double cx = body.x + followFx * AHEAD;
         double cz = body.z + followFz * AHEAD;
         double centerY = body.y + 1.28;
+
+        if (!interactionMode) {
+            if (!followPositionInitialized) {
+                smoothedFollowX = cx;
+                smoothedFollowY = centerY;
+                smoothedFollowZ = cz;
+                followPositionInitialized = true;
+            } else {
+                double followDt = Math.min(0.1, Math.max(0.0,
+                        (now - lastFollowPositionNs) / 1_000_000_000.0));
+                double followEase = 1.0 - Math.exp(-followDt * 30.0);
+                smoothedFollowX += (cx - smoothedFollowX) * followEase;
+                smoothedFollowY += (centerY - smoothedFollowY) * followEase;
+                smoothedFollowZ += (cz - smoothedFollowZ) * followEase;
+            }
+            lastFollowPositionNs = now;
+            cx = smoothedFollowX;
+            centerY = smoothedFollowY + Math.sin(now * 0.00078) * 0.006;
+            cz = smoothedFollowZ;
+        }
 
         double panelYaw = smoothedBodyYaw;
         if (interactionMode) {
@@ -719,6 +722,9 @@ public final class WorldPanel {
         // Cancel that exact transform for this panel only; the rest of the world keeps bobbing.
         Matrix4f matrix = buildStablePanelMatrix(mc, player, matrices.peek().getPositionMatrix());
 
+        // The soft ambient halo is placed behind the panel and only shows outside its silhouette.
+        drawAmbientGlow(context, matrix, cx, centerY, cz, wx, wz, nx, nz);
+
         // Render the 15 Blockbench elements as thin, world-space planes. Their small X offsets
         // are preserved as subtle layer separation, but no thickness or side faces are invented.
         VertexConsumer material = context.consumers().getBuffer(RenderLayers.entityCutoutNoCull(MATERIAL_TEXTURE_ID));
@@ -740,7 +746,7 @@ public final class WorldPanel {
         }
 
         // A transparent live-information layer is mapped to the model's front surface, not screen coordinates.
-        drawOverlay(context, matrix, cx, centerY, cz, wx, wz, nx, nz);
+        drawOverlay(context, matrix, cx, centerY, cz, wx, wz, nx, nz, cameraPos);
         matrices.pop();
 
         handleMouse(mc, cameraPos, cx, centerY, cz, wx, wz, nx, nz, libraryEntries, selected, items);
@@ -1074,11 +1080,18 @@ public final class WorldPanel {
             depthShadowTexture = new HighQualityOverlayTexture(TEX_W, TEX_H);
             mc.getTextureManager().registerTexture(DEPTH_SHADOW_TEXTURE_ID, depthShadowTexture);
         }
-        // Texture GPU allocation can finish one frame after registration. Retry until
-        // the static shadow image has actually been uploaded instead of losing the pass.
         if (!depthShadowInitialized && depthShadowTexture.getGlTexture() != null) {
             upload(depthShadowTexture, buildDepthShadowImage());
             depthShadowInitialized = true;
+        }
+
+        if (ambientGlowTexture == null) {
+            ambientGlowTexture = new HighQualityOverlayTexture(TEX_W, TEX_H);
+            mc.getTextureManager().registerTexture(AMBIENT_GLOW_TEXTURE_ID, ambientGlowTexture);
+        }
+        if (!ambientGlowInitialized && ambientGlowTexture.getGlTexture() != null) {
+            upload(ambientGlowTexture, buildAmbientGlowImage());
+            ambientGlowInitialized = true;
         }
     }
 
@@ -1584,6 +1597,74 @@ public final class WorldPanel {
     private static UiRect bottomPlayerRect() {
         int x0 = px(-10.8), x1 = px(10.8), y0 = py(2.3), y1 = py(0.2);
         return new UiRect(x0, y0, x1 - x0, y1 - y0);
+    }
+
+    private static UiRect playlistHeaderBoundsRect() {
+        int x0 = px(-9.4), x1 = px(5.2), y0 = py(12.5), y1 = py(9.2);
+        return new UiRect(x0, y0, x1 - x0, y1 - y0);
+    }
+
+    private static UiRect playlistHeaderCoverRect() {
+        int x0 = px(-9.2), y0 = py(12.5), y1 = py(9.2);
+        int size = Math.min(104, y1 - y0 - 18);
+        int coverX = x0 + 12;
+        int coverY = y0 + (y1 - y0 - size) / 2;
+        return new UiRect(coverX - 2, coverY - 2, size + 4, size + 4);
+    }
+
+    private static List<UiRect> subtractRect(UiRect source, UiRect cutout) {
+        int left = Math.max(source.x(), cutout.x());
+        int top = Math.max(source.y(), cutout.y());
+        int right = Math.min(source.right(), cutout.right());
+        int bottom = Math.min(source.bottom(), cutout.bottom());
+        if (left >= right || top >= bottom) return List.of(source);
+
+        List<UiRect> pieces = new ArrayList<>(4);
+        if (top > source.y()) {
+            pieces.add(new UiRect(source.x(), source.y(), source.width(), top - source.y()));
+        }
+        if (bottom < source.bottom()) {
+            pieces.add(new UiRect(source.x(), bottom, source.width(), source.bottom() - bottom));
+        }
+        if (left > source.x()) {
+            pieces.add(new UiRect(source.x(), top, left - source.x(), bottom - top));
+        }
+        if (right < source.right()) {
+            pieces.add(new UiRect(right, top, source.right() - right, bottom - top));
+        }
+        return List.copyOf(pieces);
+    }
+
+    private static void addSurfacePieces(List<OverlaySurface> output, UiRect source,
+                                         List<UiRect> cutouts, double modelX) {
+        List<UiRect> pieces = new ArrayList<>();
+        pieces.add(source);
+        for (UiRect cutout : cutouts) {
+            List<UiRect> next = new ArrayList<>();
+            for (UiRect piece : pieces) next.addAll(subtractRect(piece, cutout));
+            pieces = next;
+        }
+        for (UiRect piece : pieces) {
+            if (piece.width() > 0 && piece.height() > 0) output.add(new OverlaySurface(piece, modelX));
+        }
+    }
+
+    private static List<OverlaySurface> createOverlaySurfaces() {
+        List<OverlaySurface> surfaces = new ArrayList<>();
+        surfaces.add(new OverlaySurface(trackTableRect(), CONTENT_LAYER_X));
+        addSurfacePieces(surfaces, playlistHeaderBoundsRect(),
+                List.of(playlistHeaderCoverRect()), PLAYLIST_HEADER_LAYER_X);
+        surfaces.add(new OverlaySurface(sidebarRect(), SIDEBAR_LAYER_X));
+        addSurfacePieces(surfaces, bottomPlayerRect(),
+                List.of(bottomCoverRect()), BOTTOM_PLAYER_LAYER_X);
+        addSurfacePieces(surfaces, nowPlayingRect(),
+                List.of(nowPlayingCoverRect(), nowPlayingLyricsRect()), NOW_PLAYING_LAYER_X);
+        surfaces.add(new OverlaySurface(searchBarRect(), SEARCH_LAYER_X));
+        surfaces.add(new OverlaySurface(playlistHeaderCoverRect(), PLAYLIST_COVER_LAYER_X));
+        surfaces.add(new OverlaySurface(nowPlayingCoverRect(), NOW_PLAYING_COVER_LAYER_X));
+        surfaces.add(new OverlaySurface(nowPlayingLyricsRect(), LYRICS_LAYER_X));
+        surfaces.add(new OverlaySurface(bottomCoverRect(), BOTTOM_COVER_LAYER_X));
+        return List.copyOf(surfaces);
     }
 
     private static UiRect nowPlayingStatusRect() {
@@ -2568,27 +2649,101 @@ public final class WorldPanel {
                 .normal(0.0f, 1.0f, 0.0f);
     }
 
+    private static void drawAmbientGlow(WorldRenderContext context, Matrix4f matrix,
+                                         double cx, double cy, double cz,
+                                         double wx, double wz, double nx, double nz) {
+        if (ambientGlowTexture == null || ambientGlowTexture.getGlTexture() == null) return;
+
+        VertexConsumer vc = context.consumers().getBuffer(RenderLayers.entityTranslucent(AMBIENT_GLOW_TEXTURE_ID));
+        Vec3d p0 = modelPoint(AMBIENT_GLOW_LOCAL_X, -0.75, -12.2, cx, cy, cz, wx, wz, nx, nz);
+        Vec3d p1 = modelPoint(AMBIENT_GLOW_LOCAL_X, -0.75, 12.2, cx, cy, cz, wx, wz, nx, nz);
+        Vec3d p2 = modelPoint(AMBIENT_GLOW_LOCAL_X, 14.75, 12.2, cx, cy, cz, wx, wz, nx, nz);
+        Vec3d p3 = modelPoint(AMBIENT_GLOW_LOCAL_X, 14.75, -12.2, cx, cy, cz, wx, wz, nx, nz);
+        overlayVertex(vc, matrix, p0, 0, 1);
+        overlayVertex(vc, matrix, p1, 1, 1);
+        overlayVertex(vc, matrix, p2, 1, 0);
+        overlayVertex(vc, matrix, p3, 0, 0);
+    }
+
+    private static BufferedImage buildAmbientGlowImage() {
+        BufferedImage image = new BufferedImage(TEX_W, TEX_H, BufferedImage.TYPE_INT_ARGB);
+        Graphics2D g = image.createGraphics();
+        g.setRenderingHint(RenderingHints.KEY_RENDERING, RenderingHints.VALUE_RENDER_QUALITY);
+        float radius = (float) (Math.hypot(TEX_W, TEX_H) * 0.56);
+        g.setPaint(new java.awt.RadialGradientPaint(
+                new java.awt.geom.Point2D.Float(TEX_W * 0.5f, TEX_H * 0.5f),
+                radius,
+                new float[]{0.0f, 0.52f, 0.78f, 1.0f},
+                new Color[]{
+                        new Color(40, 190, 100, 24),
+                        new Color(34, 160, 88, 17),
+                        new Color(24, 120, 70, 5),
+                        new Color(24, 120, 70, 0)
+                },
+                java.awt.MultipleGradientPaint.CycleMethod.NO_CYCLE
+        ));
+        g.fillRect(0, 0, TEX_W, TEX_H);
+        g.dispose();
+        return image;
+    }
+
+    private static BufferedImage buildDepthShadowImage() {
+        BufferedImage image = new BufferedImage(TEX_W, TEX_H, BufferedImage.TYPE_INT_ARGB);
+        Graphics2D g = image.createGraphics();
+        g.scale(RENDER_SCALE, RENDER_SCALE);
+        g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+        g.setRenderingHint(RenderingHints.KEY_ALPHA_INTERPOLATION, RenderingHints.VALUE_ALPHA_INTERPOLATION_QUALITY);
+
+        for (OverlaySurface surface : SHADOW_SURFACES) {
+            UiRect r = surface.region();
+            int spread = surface == SEARCH_SURFACE ? 7 : 10;
+            paintSoftDepthShadow(g, r, spread, 42);
+        }
+
+        g.dispose();
+        return image;
+    }
+
+    private static void paintSoftDepthShadow(Graphics2D g, UiRect r, int spread, int maxAlpha) {
+        // Several low-alpha rings form a soft, static contact shadow. It is generated
+        // once, not blurred or repainted every frame.
+        for (int ring = spread; ring >= 1; ring--) {
+            double inward = (spread - ring + 1) / (double) spread;
+            int alpha = Math.max(1, (int) Math.round(maxAlpha * Math.pow(inward, 1.65) * 0.58));
+            g.setColor(new Color(0, 0, 0, alpha));
+            int offsetX = 1 + ring / 6;
+            int offsetY = 2 + ring / 4;
+            int x = r.x() + offsetX - ring;
+            int y = r.y() + offsetY - ring;
+            int width = r.width() + ring * 2;
+            int height = r.height() + ring * 2;
+            g.fillRoundRect(x, y, width, height, 14 + ring, 14 + ring);
+        }
+    }
+
     private static void drawOverlay(WorldRenderContext context, Matrix4f matrix,
-                                    double cx, double cy, double cz, double wx, double wz, double nx, double nz) {
+                                    double cx, double cy, double cz, double wx, double wz,
+                                    double nx, double nz, Vec3d cameraPos) {
         if (overlayTexture == null) return;
 
         drawDepthShadows(context, matrix, cx, cy, cz, wx, wz, nx, nz);
+        ViewLighting lighting = calculateViewLighting(cameraPos, cx, cy, cz, wx, wz, nx, nz);
 
         VertexConsumer vc = context.consumers().getBuffer(RenderLayers.entityCutoutNoCull(OVERLAY_TEXTURE_ID));
         for (OverlaySurface surface : OVERLAY_SURFACES) {
-            drawOverlayRegion(vc, matrix, cx, cy, cz, wx, wz, nx, nz, surface);
+            drawOverlayRegion(vc, matrix, cx, cy, cz, wx, wz, nx, nz, surface, lighting);
         }
     }
 
     /**
-     * Draws a single rectangular crop of the live UI texture on its own flat plane.
-     * UVs still address the original full-size texture, so text, album art and cached
-     * dirty-region updates remain unchanged.
+     * Draws a non-overlapping rectangular crop of the live UI texture on one flat
+     * surface. Album art and lyrics are excluded from the parent card and drawn on
+     * their own slightly raised planes, so no duplicate images can shimmer together.
      */
     private static void drawOverlayRegion(VertexConsumer vc, Matrix4f matrix,
                                           double cx, double cy, double cz,
                                           double wx, double wz, double nx, double nz,
-                                          OverlaySurface surface) {
+                                          OverlaySurface surface, ViewLighting lighting) {
         UiRect region = surface.region();
         int x0 = Math.max(0, Math.min(UI_W, region.x()));
         int y0 = Math.max(0, Math.min(UI_H, region.y()));
@@ -2610,16 +2765,54 @@ public final class WorldPanel {
         float u1 = x1 / (float) UI_W;
         float v0 = y0 / (float) UI_H;
         float v1 = y1 / (float) UI_H;
-        overlayVertex(vc, matrix, p0, u0, v1);
-        overlayVertex(vc, matrix, p1, u1, v1);
-        overlayVertex(vc, matrix, p2, u1, v0);
-        overlayVertex(vc, matrix, p3, u0, v0);
+        overlayVertex(vc, matrix, p0, u0, v1, overlayTint(lighting, yBottom, zLeft));
+        overlayVertex(vc, matrix, p1, u1, v1, overlayTint(lighting, yBottom, zRight));
+        overlayVertex(vc, matrix, p2, u1, v0, overlayTint(lighting, yTop, zRight));
+        overlayVertex(vc, matrix, p3, u0, v0, overlayTint(lighting, yTop, zLeft));
+    }
+
+    private static ViewLighting calculateViewLighting(Vec3d cameraPos,
+                                                       double cx, double cy, double cz,
+                                                       double wx, double wz, double nx, double nz) {
+        Vec3d panelCenter = new Vec3d(cx, cy, cz);
+        Vec3d toCamera = cameraPos.subtract(panelCenter).normalize();
+        Vec3d normal = new Vec3d(nx, panelNormalY, nz).normalize();
+        Vec3d right = new Vec3d(wx, 0.0, wz).normalize();
+        Vec3d up = new Vec3d(panelUpX, panelUpY, panelUpZ).normalize();
+        return new ViewLighting(
+                Math.max(0.0, Math.min(1.0, toCamera.dotProduct(normal))),
+                Math.max(-1.0, Math.min(1.0, toCamera.dotProduct(right))),
+                Math.max(-1.0, Math.min(1.0, toCamera.dotProduct(up)))
+        );
     }
 
     /**
-     * The shadow texture contains only soft, low-contrast drop shadows. It sits behind
-     * the raised UI planes, so depth testing hides the shadow beneath opaque surfaces
-     * and leaves a faint halo around their edges. No outline geometry or side faces.
+     * Low-amplitude view-dependent sheen. The broad highlight drifts with the
+     * camera's position around the plane; no per-frame texture upload or bloom pass.
+     */
+    private static int overlayTint(ViewLighting lighting, double modelY, double modelZ) {
+        double u = Math.max(0.0, Math.min(1.0, (modelZ + 11.0) / 22.0));
+        double v = Math.max(0.0, Math.min(1.0, modelY / 14.0));
+        double highlightU = 0.5 + lighting.side() * 0.18;
+        double highlightV = 0.5 - lighting.vertical() * 0.14;
+        double broadSpot = Math.max(0.0, 1.0 - Math.abs(u - highlightU) / 0.76)
+                * Math.max(0.0, 1.0 - Math.abs(v - highlightV) / 0.82);
+        double grazing = Math.pow(Math.max(0.0, 1.0 - lighting.facing()), 1.7);
+        double specular = (0.003 + grazing * 0.060) * broadSpot;
+        double topLight = 0.018 * v;
+        double sideLight = 0.008 * Math.max(0.0, (u - 0.5) * lighting.side() * 2.0);
+        double brightness = Math.max(0.93, Math.min(1.045,
+                0.976 + topLight + sideLight + specular));
+
+        int red = (int) Math.round(255.0 * Math.max(0.0, Math.min(1.0, brightness - 0.004)));
+        int green = (int) Math.round(255.0 * Math.max(0.0, Math.min(1.0, brightness + 0.002)));
+        int blue = (int) Math.round(255.0 * Math.max(0.0, Math.min(1.0, brightness - 0.008)));
+        return (red << 16) | (green << 8) | blue;
+    }
+
+    /**
+     * A separate translucent plane under the raised surfaces produces soft shadows
+     * around their silhouettes. Depth testing hides the shadow under the front cards.
      */
     private static void drawDepthShadows(WorldRenderContext context, Matrix4f matrix,
                                          double cx, double cy, double cz,
@@ -2637,48 +2830,18 @@ public final class WorldPanel {
         overlayVertex(vc, matrix, p3, 0, 0);
     }
 
-    private static BufferedImage buildDepthShadowImage() {
-        BufferedImage image = new BufferedImage(TEX_W, TEX_H, BufferedImage.TYPE_INT_ARGB);
-        Graphics2D g = image.createGraphics();
-        g.scale(RENDER_SCALE, RENDER_SCALE);
-        g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
-        g.setRenderingHint(RenderingHints.KEY_ALPHA_INTERPOLATION, RenderingHints.VALUE_ALPHA_INTERPOLATION_QUALITY);
-
-        for (OverlaySurface surface : SHADOW_SURFACES) {
-            UiRect r = surface.region();
-            int spread = surface == SEARCH_SURFACE ? 7 : 10;
-            paintSoftDepthShadow(g, r, spread, 26);
-        }
-
-        g.dispose();
-        return image;
-    }
-
-    private static void paintSoftDepthShadow(Graphics2D g, UiRect r, int spread, int maxAlpha) {
-        // Layered translucent rounded rectangles approximate a soft contact shadow
-        // without a shader, blur pass, thick frame, or per-frame CPU work.
-        for (int ring = spread; ring >= 1; ring--) {
-            double inward = (spread - ring + 1) / (double) spread;
-            int alpha = Math.max(1, (int) Math.round(maxAlpha * inward * inward * 0.30));
-            g.setColor(new Color(0, 0, 0, alpha));
-            int offsetX = 1 + ring / 6;
-            int offsetY = 2 + ring / 4;
-            int x = r.x() + offsetX - ring;
-            int y = r.y() + offsetY - ring;
-            int width = r.width() + ring * 2;
-            int height = r.height() + ring * 2;
-            g.fillRoundRect(x, y, width, height, 14 + ring, 14 + ring);
-        }
+    private static void overlayVertex(VertexConsumer vc, Matrix4f matrix, Vec3d p,
+                                      float u, float v) {
+        overlayVertex(vc, matrix, p, u, v, 0xFFFFFF);
     }
 
     private static void overlayVertex(VertexConsumer vc, Matrix4f matrix, Vec3d p,
-                                      float u, float v) {
+                                      float u, float v, int rgb) {
         vc.vertex(matrix, (float) p.x, (float) p.y, (float) p.z)
-                .color(255, 255, 255, 255)
+                .color((rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255, 255)
                 .texture(u, v)
                 .overlay(OverlayTexture.DEFAULT_UV)
                 .light(FULL_BRIGHT)
-                // Constant normal prevents diffuse shading from changing with player yaw.
                 .normal(0.0f, 1.0f, 0.0f);
     }
 
