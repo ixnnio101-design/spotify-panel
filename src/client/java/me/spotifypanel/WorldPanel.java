@@ -772,7 +772,14 @@ public final class WorldPanel {
         // Render the 15 Blockbench elements as thin, world-space planes. Their small X offsets
         // are preserved as subtle layer separation, but no thickness or side faces are invented.
         VertexConsumer material = context.consumers().getBuffer(RenderLayers.entityCutoutNoCull(MATERIAL_TEXTURE_ID));
+        boolean searching = searchMode();
         for (ModelPart part : MODEL_PARTS) {
+            // Search results use the full playlist-header area. Hide only the
+            // Blockbench playlist_info backing plate so the underlying continuous
+            // track-list body is exposed; every other model element stays intact.
+            if (searching && "playlist_info".equals(part.name())) {
+                continue;
+            }
             drawModelPart(material, matrix, cx, centerY, cz, wx, wz, nx, nz, part);
         }
         // Reuse the library-icon geometry for each visible item.
