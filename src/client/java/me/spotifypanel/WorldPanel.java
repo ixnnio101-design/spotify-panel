@@ -151,22 +151,39 @@ public final class WorldPanel {
     private static int[] firstWrappedIndexBySource = new int[0];
     private static final Pattern LYRICS_LINE_BREAK_PATTERN = Pattern.compile("\\n");
     private static final Pattern LYRICS_WORD_SEPARATOR_PATTERN = Pattern.compile("\\s+");
-    // Bundle a Cyrillic-capable UI typeface so the panel renders consistently on every OS.
-    // Font files are distributed under the SIL Open Font License (see fonts/OFL.txt).
-    private static final Font UI_FONT_REGULAR = loadUiFont("Manrope-Regular.ttf", Font.PLAIN);
-    private static final Font UI_FONT_SEMIBOLD = loadUiFont("Manrope-SemiBold.ttf", Font.BOLD);
-    private static final Font UI_FONT_BOLD = loadUiFont("Manrope-Bold.ttf", Font.BOLD);
+    // Onest is an open-licensed neo-grotesque with extensive Cyrillic coverage.
+    // CI creates static weight instances from the bundled variable source because Java AWT
+    // does not expose OpenType variation-axis coordinates on the project's runtime JDK.
+    // All font files are distributed under the SIL Open Font License (see fonts/OFL.txt).
+    private static final Font UI_FONT_REGULAR = loadUiFont("Onest-Regular.ttf", Font.PLAIN);
+    private static final Font UI_FONT_SEMIBOLD = loadUiFont("Onest-SemiBold.ttf", Font.BOLD);
+    private static final Font UI_FONT_BOLD = loadUiFont("Onest-Bold.ttf", Font.BOLD);
 
     private static Font loadUiFont(String fileName, int fallbackStyle) {
         String resource = "/assets/spotify-panel/fonts/" + fileName;
+        Font font = tryLoadUiFont(resource);
+        if (font != null) {
+            return font;
+        }
+
+        // Local IDE builds may skip the font-instancing helper. Keep the panel readable by
+        // loading the bundled variable source and letting AWT synthesize the requested style.
+        String variableResource = "/assets/spotify-panel/fonts/Onest-Variable.ttf";
+        font = tryLoadUiFont(variableResource);
+        if (font != null) {
+            return fallbackStyle == Font.PLAIN ? font : font.deriveFont(fallbackStyle);
+        }
+
+        System.err.println("[SpotifyPanel] Could not load bundled UI font: " + resource);
+        return new Font(Font.SANS_SERIF, fallbackStyle, 12);
+    }
+
+    private static Font tryLoadUiFont(String resource) {
         try (InputStream input = WorldPanel.class.getResourceAsStream(resource)) {
-            if (input == null) {
-                throw new IllegalStateException("Missing UI font resource: " + resource);
-            }
-            return Font.createFont(Font.TRUETYPE_FONT, input);
+            return input == null ? null : Font.createFont(Font.TRUETYPE_FONT, input);
         } catch (Exception e) {
-            System.err.println("[SpotifyPanel] Could not load UI font " + resource + ": " + e.getMessage());
-            return new Font(Font.SANS_SERIF, fallbackStyle, 12);
+            System.err.println("[SpotifyPanel] Could not read UI font " + resource + ": " + e.getMessage());
+            return null;
         }
     }
 
@@ -3268,7 +3285,7 @@ public final class WorldPanel {
     private static void drawReadableText(Graphics2D g, String text, int x, int y, Color color) {
         if (text == null || text.isEmpty()) return;
         Color old = g.getColor();
-        drawUiText(g, text, x + 1, y + 1, new Color(0, 0, 0, 170));
+        drawUiText(g, text, x + 1, y + 1, new Color(0, 0, 0, 105));
         drawUiText(g, text, x, y, color == null ? old : color);
     }
 
