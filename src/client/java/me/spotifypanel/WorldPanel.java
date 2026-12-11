@@ -381,8 +381,13 @@ public final class WorldPanel {
     private static final double LYRICS_LAYER_X = -1.02;
     private static final double BOTTOM_COVER_LAYER_X = -1.10;
     private static final double NOW_PLAYING_COVER_LAYER_X = -1.14;
+    // Search results replace the playlist header and track table with one continuous
+    // inset surface. Its depth is just in front of the old header artwork plane.
+    private static final double SEARCH_RESULTS_LAYER_X = -1.04;
 
     private static final List<OverlaySurface> OVERLAY_SURFACES = createOverlaySurfaces();
+    private static final OverlaySurface SEARCH_RESULTS_SURFACE =
+            new OverlaySurface(contentRect(), SEARCH_RESULTS_LAYER_X);
     private static final List<OverlaySurface> SHADOW_SURFACES = OVERLAY_SURFACES;
 
     public static void register() {
@@ -1596,9 +1601,10 @@ public final class WorldPanel {
 
     private static UiRect searchRowsRect() {
         int x0 = px(-9.4), x1 = px(5.2), y0 = py(SEARCH_RESULTS_TOP), y1 = py(2.4);
-        // Search headings and column labels stay fixed; include the footer hint below the rows.
-        int rowsTop = y0 + 54;
-        return new UiRect(x0, rowsTop, x1 - x0, y1 - rowsTop);
+        // Keep the dirty rectangle identical to paintSearchResults()' row clip.
+        // This prevents the 2px margin from being cleared but never repainted.
+        int rowsTop = y0 + 59 - 3;
+        return new UiRect(x0 + 4, rowsTop, x1 - x0 - 8, y1 - rowsTop);
     }
 
     private static UiRect playlistHeaderRect() {
@@ -1710,6 +1716,15 @@ public final class WorldPanel {
         surfaces.add(new OverlaySurface(nowPlayingCoverRect(), NOW_PLAYING_COVER_LAYER_X));
         surfaces.add(new OverlaySurface(nowPlayingLyricsRect(), LYRICS_LAYER_X));
         surfaces.add(new OverlaySurface(bottomCoverRect(), BOTTOM_COVER_LAYER_X));
+        return List.copyOf(surfaces);
+    }
+
+    private static List<OverlaySurface> activeOverlaySurfaces() {
+        if (!searchMode()) return OVERLAY_SURFACES;
+        List<OverlaySurface> surfaces = new ArrayList<>(OVERLAY_SURFACES);
+        // This topmost single quad bridges the former header artwork cutout and the
+        // lower table plane. The search list therefore has no split-depth seams.
+        surfaces.add(SEARCH_RESULTS_SURFACE);
         return List.copyOf(surfaces);
     }
 
@@ -2825,7 +2840,7 @@ public final class WorldPanel {
         ViewLighting lighting = calculateViewLighting(cameraPos, cx, cy, cz, wx, wz, nx, nz);
 
         VertexConsumer vc = context.consumers().getBuffer(RenderLayers.entityCutoutNoCull(OVERLAY_TEXTURE_ID));
-        for (OverlaySurface surface : OVERLAY_SURFACES) {
+        for (OverlaySurface surface : activeOverlaySurfaces()) {
             drawOverlayRegion(vc, matrix, cx, cy, cz, wx, wz, nx, nz, surface, lighting);
         }
     }
@@ -3245,7 +3260,7 @@ public final class WorldPanel {
         double[] nearest = null;
         double nearestDistance = Double.POSITIVE_INFINITY;
 
-        for (OverlaySurface surface : OVERLAY_SURFACES) {
+        for (OverlaySurface surface : activeOverlaySurfaces()) {
             UiRect region = surface.region();
             Vec3d planeCenter = modelPoint(surface.modelX(), MODEL_CENTER_Y, 0,
                     cx, cy, cz, wx, wz, nx, nz);
