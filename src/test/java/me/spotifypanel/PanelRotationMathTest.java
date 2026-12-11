@@ -49,11 +49,11 @@ public class PanelRotationMathTest {
     public void lookingTowardTheRightPanelEdgeStillAddsABoundedYawNudge() {
         double target = call("edgeAimTargetYaw",
                 new Class<?>[]{
-                        double.class, double.class, double.class,
-                        double.class, double.class, double.class,
-                        double.class, double.class, double.class
+                        double.class, double.class, double.class, double.class,
+                        double.class, double.class, double.class, double.class,
+                        double.class, double.class
                 },
-                720.0, 0.0, 0.0, 1.0, -2.0, 2.0, 0.9, 15.0, 1.0);
+                720.0, 720.0, 0.0, 0.0, 1.0, -2.0, 2.0, 0.9, 15.0, 1.0);
 
         assertEquals("Edge aiming should add the 15-degree cap without losing the 720-degree turn count",
                 735.0, target, 1.0e-6);
@@ -63,11 +63,11 @@ public class PanelRotationMathTest {
     public void lookingAtThePanelCenterDoesNotAddAnEdgeNudge() {
         double target = call("edgeAimTargetYaw",
                 new Class<?>[]{
-                        double.class, double.class, double.class,
-                        double.class, double.class, double.class,
-                        double.class, double.class, double.class
+                        double.class, double.class, double.class, double.class,
+                        double.class, double.class, double.class, double.class,
+                        double.class, double.class
                 },
-                720.0, 0.0, 0.0, 0.0, -2.0, 2.0, 0.5, 15.0, 1.0);
+                720.0, 720.0, 0.0, 0.0, 0.0, -2.0, 2.0, 0.5, 15.0, 1.0);
 
         assertEquals(720.0, target, 1.0e-6);
     }
