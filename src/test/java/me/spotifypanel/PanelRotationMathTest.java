@@ -71,4 +71,17 @@ public class PanelRotationMathTest {
 
         assertEquals(720.0, target, 1.0e-6);
     }
+    @Test
+    public void volumeDragKeepsTheLastValidCrosshairAimInsteadOfCenteringThePanel() {
+        double retainedAim = call("nextCrosshairAimU",
+                new Class<?>[]{
+                        boolean.class, boolean.class, boolean.class,
+                        double.class, double.class
+                },
+                true, false, true, 0.88, 0.50);
+
+        assertEquals("Starting a volume drag must not clear the corner-aim value",
+                0.88, retainedAim, 1.0e-9);
+    }
+
 }
