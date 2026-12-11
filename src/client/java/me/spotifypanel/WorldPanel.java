@@ -381,13 +381,11 @@ public final class WorldPanel {
     private static final double LYRICS_LAYER_X = -1.02;
     private static final double BOTTOM_COVER_LAYER_X = -1.10;
     private static final double NOW_PLAYING_COVER_LAYER_X = -1.14;
-    // Search results replace the playlist header and track table with one continuous
-    // inset surface. Its depth is just in front of the old header artwork plane.
-    private static final double SEARCH_RESULTS_LAYER_X = -1.04;
-
     private static final List<OverlaySurface> OVERLAY_SURFACES = createOverlaySurfaces();
-    private static final OverlaySurface SEARCH_RESULTS_SURFACE =
-            new OverlaySurface(contentRect(), SEARCH_RESULTS_LAYER_X);
+    // Search mode reuses the ordinary header and table planes. The header's artwork
+    // cutout is removed and both regions share CONTENT_LAYER_X, so the two existing
+    // quads meet flush without introducing a third, full-width search-only plane.
+    private static final List<OverlaySurface> SEARCH_MODE_SURFACES = createSearchModeSurfaces();
     private static final List<OverlaySurface> SHADOW_SURFACES = OVERLAY_SURFACES;
 
     public static void register() {
@@ -1719,13 +1717,28 @@ public final class WorldPanel {
         return List.copyOf(surfaces);
     }
 
-    private static List<OverlaySurface> activeOverlaySurfaces() {
-        if (!searchMode()) return OVERLAY_SURFACES;
-        List<OverlaySurface> surfaces = new ArrayList<>(OVERLAY_SURFACES);
-        // This topmost single quad bridges the former header artwork cutout and the
-        // lower table plane. The search list therefore has no split-depth seams.
-        surfaces.add(SEARCH_RESULTS_SURFACE);
+    private static List<OverlaySurface> createSearchModeSurfaces() {
+        List<OverlaySurface> surfaces = new ArrayList<>(OVERLAY_SURFACES.size());
+
+        for (OverlaySurface surface : OVERLAY_SURFACES) {
+            // Search results replace the playlist header artwork. Remove its split
+            // pieces and the separate cover plane; keep every unrelated panel region.
+            if (surface.modelX() == PLAYLIST_HEADER_LAYER_X
+                    || surface.modelX() == PLAYLIST_COVER_LAYER_X) {
+                continue;
+            }
+            surfaces.add(surface);
+        }
+
+        // Recreate only the existing header rectangle, without its album-art cutout,
+        // at the same depth as trackTableRect(). The header and table now meet exactly
+        // along py(9.2), using the same UV mapping and the same base plane.
+        surfaces.add(new OverlaySurface(playlistHeaderBoundsRect(), CONTENT_LAYER_X));
         return List.copyOf(surfaces);
+    }
+
+    private static List<OverlaySurface> activeOverlaySurfaces() {
+        return searchMode() ? SEARCH_MODE_SURFACES : OVERLAY_SURFACES;
     }
 
     private static UiRect nowPlayingStatusRect() {
