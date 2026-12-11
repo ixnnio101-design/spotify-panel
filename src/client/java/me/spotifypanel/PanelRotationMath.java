@@ -57,4 +57,24 @@ final class PanelRotationMath {
         double correction = Math.max(-max, Math.min(max, edgeYawError * strength));
         return baseFacingYaw + correction;
     }
+    /**
+     * Resolve the horizontal aim used by the close-range panel turn.
+     * During a slider drag the ray is intentionally intersected with an unbounded
+     * transport plane, not the normal panel hit surfaces. Keep the last valid panel
+     * aim while that alternate plane is active instead of resetting the yaw to center.
+     */
+    static double nextCrosshairAimU(boolean crosshairInput, boolean insidePanel,
+                                    boolean dragging, double previousAimU, double hitU) {
+        if (!crosshairInput) return Double.NaN;
+
+        if (dragging) {
+            return Double.isFinite(previousAimU)
+                    ? Math.max(0.0, Math.min(1.0, previousAimU))
+                    : Double.NaN;
+        }
+
+        if (!insidePanel || !Double.isFinite(hitU)) return Double.NaN;
+        return Math.max(0.0, Math.min(1.0, hitU));
+    }
+
 }

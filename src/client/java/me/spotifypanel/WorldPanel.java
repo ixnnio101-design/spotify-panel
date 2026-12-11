@@ -3083,13 +3083,12 @@ public final class WorldPanel {
         }
         boolean insidePanel = uv[0] >= 0.0 && uv[0] <= 1.0 && uv[1] >= 0.0 && uv[1] <= 1.0;
         crosshairOnPanel = crosshairInput && insidePanel;
-        if (crosshairInput && insidePanel && dragMode == DRAG_NONE) {
-            crosshairAimU = uv[0];
-            crosshairAimUpdatedNs = System.nanoTime();
-        } else {
-            crosshairAimU = Double.NaN;
-            crosshairAimUpdatedNs = 0L;
-        }
+        // While a transport drag is active the ray is intersected with an unbounded
+        // slider plane. That UV is not the panel's visual aim point, so preserve the
+        // last valid crosshair U until the drag ends instead of snapping yaw to center.
+        crosshairAimU = PanelRotationMath.nextCrosshairAimU(
+                crosshairInput, insidePanel, dragMode != DRAG_NONE, crosshairAimU, uv[0]);
+        crosshairAimUpdatedNs = Double.isFinite(crosshairAimU) ? System.nanoTime() : 0L;
 
         if (crosshairInput && !insidePanel && dragMode == DRAG_NONE) {
             wasLeftDown = down;
