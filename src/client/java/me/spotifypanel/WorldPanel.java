@@ -151,8 +151,36 @@ public final class WorldPanel {
     private static int[] firstWrappedIndexBySource = new int[0];
     private static final Pattern LYRICS_LINE_BREAK_PATTERN = Pattern.compile("\\n");
     private static final Pattern LYRICS_WORD_SEPARATOR_PATTERN = Pattern.compile("\\s+");
-    private static final Font LYRICS_NORMAL_FONT = new Font(Font.SANS_SERIF, Font.PLAIN, 11);
-    private static final Font LYRICS_ACTIVE_FONT = new Font(Font.SANS_SERIF, Font.BOLD, 14);
+    // Bundle a Cyrillic-capable UI typeface so the panel renders consistently on every OS.
+    // Font files are distributed under the SIL Open Font License (see fonts/OFL.txt).
+    private static final Font UI_FONT_REGULAR = loadUiFont("Manrope-Regular.ttf", Font.PLAIN);
+    private static final Font UI_FONT_SEMIBOLD = loadUiFont("Manrope-SemiBold.ttf", Font.BOLD);
+    private static final Font UI_FONT_BOLD = loadUiFont("Manrope-Bold.ttf", Font.BOLD);
+
+    private static Font loadUiFont(String fileName, int fallbackStyle) {
+        String resource = "/assets/spotify-panel/fonts/" + fileName;
+        try (InputStream input = WorldPanel.class.getResourceAsStream(resource)) {
+            if (input == null) {
+                throw new IllegalStateException("Missing UI font resource: " + resource);
+            }
+            return Font.createFont(Font.TRUETYPE_FONT, input);
+        } catch (Exception e) {
+            System.err.println("[SpotifyPanel] Could not load UI font " + resource + ": " + e.getMessage());
+            return new Font(Font.SANS_SERIF, fallbackStyle, 12);
+        }
+    }
+
+    private static Font uiFont(int style, int size) {
+        Font base = (style & Font.BOLD) != 0 ? UI_FONT_SEMIBOLD : UI_FONT_REGULAR;
+        return base.deriveFont((float) size);
+    }
+
+    private static Font uiFontBold(int size) {
+        return UI_FONT_BOLD.deriveFont((float) size);
+    }
+
+    private static final Font LYRICS_NORMAL_FONT = uiFont(Font.PLAIN, 11);
+    private static final Font LYRICS_ACTIVE_FONT = uiFont(Font.BOLD, 14);
     private static final long LYRICS_ANIMATION_FRAME_NS = 8_333_333L; // up to 120 Hz
     private static long paintedProgressSecond = Long.MIN_VALUE;
     private static long lastProgressRegionPaintNs;
@@ -1790,7 +1818,7 @@ public final class WorldPanel {
         String shown = searchText.isEmpty() ? "Поиск треков" : searchText;
         int textX = x0 + 47;
         int baseline = y0 + (y1 - y0) / 2 + 8;
-        g.setFont(new Font(Font.SANS_SERIF, searchText.isEmpty() ? Font.PLAIN : Font.BOLD, 22));
+        g.setFont(uiFont(searchText.isEmpty() ? Font.PLAIN : Font.BOLD, 22));
         Color textColor = searchText.isEmpty() ? new Color(162, 180, 168) : new Color(248, 252, 249);
         String fitted = fit(g, shown, x1 - textX - 42);
         drawReadableText(g, fitted, textX, baseline, textColor);
@@ -1802,7 +1830,7 @@ public final class WorldPanel {
         }
 
         int clearX = x1 - 27;
-        g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 23));
+        g.setFont(uiFont(Font.BOLD, 23));
         g.setColor(searchText.isEmpty() ? new Color(90, 110, 96) : new Color(230, 240, 233));
         drawUiText(g, "×", clearX, baseline, g.getColor());
     }
@@ -1811,10 +1839,10 @@ public final class WorldPanel {
         int x0 = px(-9.4), x1 = px(5.2), y0 = py(SEARCH_RESULTS_TOP), y1 = py(2.4);
         g.setColor(new Color(7, 12, 9, 250));
         g.fillRect(x0, y0, x1 - x0, y1 - y0);
-        g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 16));
+        g.setFont(uiFont(Font.BOLD, 16));
         g.setColor(new Color(30, 225, 100));
         drawUiText(g, "РЕЗУЛЬТАТЫ ПОИСКА", x0 + 13, y0 + 22, g.getColor());
-        g.setFont(new Font(Font.SANS_SERIF, Font.PLAIN, 14));
+        g.setFont(uiFont(Font.PLAIN, 14));
         g.setColor(new Color(184, 201, 189));
         String queryLabel = fit(g, searchText, Math.max(40, x1 - x0 - 230));
         drawUiText(g, queryLabel, x0 + 210, y0 + 22, g.getColor());
@@ -1822,31 +1850,31 @@ public final class WorldPanel {
         g.drawLine(x0 + 10, y0 + 31, x1 - 10, y0 + 31);
 
         if (searchDebounceAtMs > 0) {
-            g.setFont(new Font(Font.SANS_SERIF, Font.PLAIN, 19));
+            g.setFont(uiFont(Font.PLAIN, 19));
             g.setColor(new Color(215, 225, 218));
             drawUiText(g, "Подготовка поиска…", x0 + 20, y0 + 78, g.getColor());
             return;
         }
         if (searchLoading) {
-            g.setFont(new Font(Font.SANS_SERIF, Font.PLAIN, 19));
+            g.setFont(uiFont(Font.PLAIN, 19));
             g.setColor(new Color(215, 225, 218));
             drawUiText(g, "Ищу треки в Spotify…", x0 + 20, y0 + 78, g.getColor());
             return;
         }
         if (!searchError.isEmpty()) {
-            g.setFont(new Font(Font.SANS_SERIF, Font.PLAIN, 15));
+            g.setFont(uiFont(Font.PLAIN, 15));
             g.setColor(new Color(255, 178, 130));
             drawUiText(g, fit(g, searchError, x1 - x0 - 36), x0 + 18, y0 + 75, g.getColor());
             return;
         }
         if (searchResults.isEmpty()) {
-            g.setFont(new Font(Font.SANS_SERIF, Font.PLAIN, 17));
+            g.setFont(uiFont(Font.PLAIN, 17));
             g.setColor(new Color(202, 215, 206));
             drawUiText(g, "Ничего не найдено. Попробуй другое название.", x0 + 18, y0 + 78, g.getColor());
             return;
         }
 
-        g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 13));
+        g.setFont(uiFont(Font.BOLD, 13));
         g.setColor(new Color(213, 224, 216));
         drawUiText(g, "#", x0 + 15, y0 + 49, g.getColor());
         drawUiText(g, "НАЗВАНИЕ", x0 + 43, y0 + 49, g.getColor());
@@ -1885,22 +1913,22 @@ public final class WorldPanel {
             int durationLeft = searchDurationLeft, durationRight = searchDurationRight;
             // Keep a real gutter between artist names and the time column.
             int artistRight = durationLeft - 14;
-            g.setFont(new Font(Font.MONOSPACED, Font.BOLD, 17));
+            g.setFont(uiFont(Font.BOLD, 17));
             g.setColor(playing ? new Color(30, 235, 105) : new Color(220, 232, 223));
             String number = Integer.toString(itemIndex + 1);
             drawUiText(g, number, x0 + 14, baseline, g.getColor());
 
-            g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 18));
+            g.setFont(uiFont(Font.BOLD, 18));
             g.setColor(playing ? new Color(220, 255, 232) : Color.WHITE);
             String title = fit(g, safe(item.title(), "Без названия"), titleRight - titleLeft);
             drawReadableText(g, title, titleLeft, baseline, g.getColor());
 
-            g.setFont(new Font(Font.SANS_SERIF, Font.PLAIN, 16));
+            g.setFont(uiFont(Font.PLAIN, 16));
             g.setColor(new Color(223, 234, 226));
             String artists = fit(g, safe(item.artists(), ""), artistRight - artistLeft);
             drawReadableText(g, artists, artistLeft, baseline, g.getColor());
 
-            g.setFont(new Font(Font.MONOSPACED, Font.BOLD, 16));
+            g.setFont(uiFont(Font.BOLD, 16));
             g.setColor(new Color(235, 241, 236));
             String duration = formatTime(item.durationMs());
             drawUiText(g, duration, durationLeft + Math.max(0,
@@ -1908,7 +1936,7 @@ public final class WorldPanel {
         }
         g.setClip(oldClip);
         if (searchResults.size() > SEARCH_VISIBLE_ROWS) {
-            g.setFont(new Font(Font.SANS_SERIF, Font.PLAIN, 12));
+            g.setFont(uiFont(Font.PLAIN, 12));
             g.setColor(new Color(160, 181, 167));
             drawUiText(g, "Колёсико — прокрутка результатов", x1 - 220, y1 - 7, g.getColor());
         }
@@ -1928,7 +1956,7 @@ public final class WorldPanel {
         g.setColor(new Color(30, 215, 96));
         g.fillRect(libX, libY, Math.max(18, right - left - 16), 28);
         g.setColor(new Color(5, 18, 10));
-        g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 19));
+        g.setFont(uiFont(Font.BOLD, 19));
         drawUiText(g, "≡", libX + 8, libY + 21, g.getColor());
 
         int first = Math.max(0, (int) Math.floor(sideScrollVisual));
@@ -1953,17 +1981,17 @@ public final class WorldPanel {
             g.setColor(new Color(5, 12, 8, 220));
             g.fillRect(x + iconSize - 13, y + iconSize - 13, 13, 13);
             g.setColor(new Color(235, 245, 238));
-            g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 14));
+            g.setFont(uiFont(Font.BOLD, 14));
             drawUiText(g, p.iconMark(), x + iconSize - 11, y + iconSize - 3, g.getColor());
         }
         g.setClip(oldClip);
         if (sideScrollVisual > 0.01) {
-            g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 12));
+            g.setFont(uiFont(Font.BOLD, 12));
             g.setColor(new Color(180, 204, 188));
             drawUiText(g, "▲", left + 15, y0 - 8, g.getColor());
         }
         if (sideScrollVisual + 7.0 < libraryEntries.size()) {
-            g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 12));
+            g.setFont(uiFont(Font.BOLD, 12));
             g.setColor(new Color(180, 204, 188));
             drawUiText(g, "▼", left + 15, y0 + 7 * 46 + 9, g.getColor());
         }
@@ -1992,14 +2020,14 @@ public final class WorldPanel {
 
         int textX = coverX + coverSize + 16;
         int textWidth = Math.max(80, x1 - textX - 16);
-        g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 17));
+        g.setFont(uiFont(Font.BOLD, 17));
         g.setColor(new Color(250, 252, 250));
         drawReadableText(g, selected == null ? "МЕДИАТЕКА" : selected.kindLabel(), textX, y0 + 27, new Color(255, 255, 255));
         String title = selected == null ? "Твоя медиатека" : safe(selected.name(), "Элемент Spotify");
-        g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 44));
+        g.setFont(uiFontBold(44));
         g.setColor(Color.WHITE);
         drawReadableText(g, fit(g, title, textWidth), textX, y0 + 76, Color.WHITE);
-        g.setFont(new Font(Font.SANS_SERIF, Font.PLAIN, 16));
+        g.setFont(uiFont(Font.PLAIN, 16));
         g.setColor(new Color(245, 248, 245, 245));
         String countLabel = selected == null ? "" : switch (selected.kind()) {
             case "artist" -> "релизов";
@@ -2084,7 +2112,7 @@ public final class WorldPanel {
                                         List<SpotifyClient.Item> items, SpotifyClient.LibraryEntry selected) {
         int x0 = px(-9.4), x1 = px(5.2), y0 = py(9.2), y1 = py(2.4);
         fillPlaylistContentGradient(g, x0, y0, x1 - x0, y1 - y0, selected);
-        g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 13));
+        g.setFont(uiFont(Font.BOLD, 13));
         g.setColor(new Color(248, 250, 248));
         drawUiText(g, "#", x0 + 14, y0 + 22, g.getColor());
         drawUiText(g, "НАЗВАНИЕ", x0 + 42, y0 + 22, g.getColor());
@@ -2098,21 +2126,21 @@ public final class WorldPanel {
         g.drawLine(x0 + 10, y0 + 30, x1 - 10, y0 + 30);
 
         if (selected == null) {
-            g.setFont(new Font(Font.SANS_SERIF, Font.PLAIN, 15));
+            g.setFont(uiFont(Font.PLAIN, 15));
             g.setColor(new Color(205, 215, 208));
             drawUiText(g, "Выбери элемент своей медиатеки слева", x0 + 18, y0 + 70, g.getColor());
             return;
         }
         if (items == null) {
             String error = SpotifyPanelMod.spotify.itemError(selected);
-            g.setFont(new Font(Font.SANS_SERIF, Font.PLAIN, 15));
+            g.setFont(uiFont(Font.PLAIN, 15));
             g.setColor(new Color(205, 215, 208));
             String message = error.isEmpty() ? "Загружаю содержимое из Spotify…" : error;
             drawUiText(g, fit(g, message, x1 - x0 - 36), x0 + 18, y0 + 70, g.getColor());
             return;
         }
         if (items.isEmpty()) {
-            g.setFont(new Font(Font.SANS_SERIF, Font.PLAIN, 15));
+            g.setFont(uiFont(Font.PLAIN, 15));
             g.setColor(new Color(205, 215, 208));
             String error = SpotifyPanelMod.spotify.itemError(selected);
             String message = error.isEmpty()
@@ -2155,24 +2183,24 @@ public final class WorldPanel {
             // Reserve a separate time column and a visible gutter so artist text cannot touch it.
             int artistRight = durationLeft - 14;
 
-            g.setFont(new Font(Font.MONOSPACED, Font.BOLD, 17));
+            g.setFont(uiFont(Font.BOLD, 17));
             g.setColor(blend(numberBase, numberActive, highlight));
             String number = Integer.toString(itemIndex + 1);
             drawReadableText(g, number, numberCenter - g.getFontMetrics().stringWidth(number) / 2,
                     textBaseline, blend(new Color(235, 240, 236), numberActive, highlight));
 
-            g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 18));
+            g.setFont(uiFont(Font.BOLD, 18));
             g.setColor(blend(titleBase, titleActive, highlight));
             String title = fit(g, safe(item.title(), "Без названия"), titleRight - titleLeft);
             drawReadableText(g, title, titleLeft, textBaseline,
                     blend(Color.WHITE, titleActive, highlight));
 
-            g.setFont(new Font(Font.SANS_SERIF, Font.PLAIN, 16));
+            g.setFont(uiFont(Font.PLAIN, 16));
             g.setColor(new Color(235, 240, 236));
             String artists = fit(g, safe(item.artists(), ""), artistRight - artistLeft);
             drawReadableText(g, artists, artistLeft, textBaseline, new Color(242, 246, 243));
 
-            g.setFont(new Font(Font.MONOSPACED, Font.BOLD, 16));
+            g.setFont(uiFont(Font.BOLD, 16));
             g.setColor(new Color(245, 247, 245));
             String duration = formatTime(item.durationMs());
             drawReadableText(g, duration, durationLeft + (durationRight - durationLeft - g.getFontMetrics().stringWidth(duration)) / 2,
@@ -2208,14 +2236,14 @@ public final class WorldPanel {
 
         int textLeft = x0 + 9;
         int textWidth = x1 - x0 - 18;
-        g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 13));
+        g.setFont(uiFont(Font.BOLD, 13));
         drawReadableText(g, "СЕЙЧАС ИГРАЕТ", textLeft, nowPlayingLabelBaseline(), new Color(30, 245, 110));
-        g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 20));
+        g.setFont(uiFont(Font.BOLD, 20));
         g.setColor(Color.WHITE);
         String title = s.track() == null ? titleForInactive(s) : s.track().title();
         drawReadableText(g, fit(g, safe(title, "Ничего не играет"), textWidth),
                 textLeft, nowPlayingTitleBaseline(), Color.WHITE);
-        g.setFont(new Font(Font.SANS_SERIF, Font.PLAIN, 14));
+        g.setFont(uiFont(Font.PLAIN, 14));
         String artist = s.track() == null ? statusDetail(s) : s.track().artists();
         drawReadableText(g, fit(g, safe(artist, ""), textWidth),
                 textLeft, nowPlayingArtistBaseline(), new Color(220, 228, 222));
@@ -2488,13 +2516,13 @@ public final class WorldPanel {
         int[] cover = s.track() == null ? null : SpotifyPanelMod.spotify.pixels(s.track().coverUrl(), 48);
         drawCover(g, cover, 48, leftCover, leftY, 50);
         int center = (px(-3.0) + px(3.0)) / 2;
-        g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 17));
+        g.setFont(uiFont(Font.BOLD, 17));
         g.setColor(Color.WHITE);
         String bottomTitle = s.track() == null ? "Spotify" : s.track().title();
         int trackTextX = leftCover + 58;
         int trackTextMax = Math.max(120, Math.min(190, center - 60 - trackTextX));
         drawReadableText(g, fit(g, bottomTitle, trackTextMax), trackTextX, leftY + 22, Color.WHITE);
-        g.setFont(new Font(Font.SANS_SERIF, Font.PLAIN, 15));
+        g.setFont(uiFont(Font.PLAIN, 15));
         g.setColor(new Color(242, 245, 242));
         String bottomArtist = s.track() == null ? "Подключи аккаунт" : s.track().artists();
         drawReadableText(g, fit(g, bottomArtist, trackTextMax), trackTextX, leftY + 43, new Color(238, 242, 239));
@@ -2526,7 +2554,7 @@ public final class WorldPanel {
         g.fillRect(barX, barY, barRight - barX, 4);
         g.setColor(new Color(30, 215, 96));
         g.fillRect(barX, barY, (int) ((barRight - barX) * fraction), 4);
-        g.setFont(new Font(Font.MONOSPACED, Font.BOLD, 14));
+        g.setFont(uiFont(Font.BOLD, 14));
         g.setColor(new Color(238, 242, 239));
         drawUiText(g, formatTime(progress), barX, barY - 5, g.getColor());
         String total = formatTime(duration);
@@ -2558,10 +2586,10 @@ public final class WorldPanel {
         int center = (px(-3.0) + px(3.0)) / 2;
         int trackTextX = leftCover + 58;
         int trackTextMax = Math.max(120, Math.min(190, center - 60 - trackTextX));
-        g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 17));
+        g.setFont(uiFont(Font.BOLD, 17));
         drawReadableText(g, fit(g, s.track() == null ? "Spotify" : s.track().title(), trackTextMax),
                 trackTextX, leftY + 22, Color.WHITE);
-        g.setFont(new Font(Font.SANS_SERIF, Font.PLAIN, 15));
+        g.setFont(uiFont(Font.PLAIN, 15));
         drawReadableText(g, fit(g, s.track() == null ? "Подключи аккаунт" : s.track().artists(), trackTextMax),
                 trackTextX, leftY + 43, new Color(238, 242, 239));
     }
@@ -2597,7 +2625,7 @@ public final class WorldPanel {
         g.fillRect(barX, barY, barRight - barX, 4);
         g.setColor(new Color(30, 215, 96));
         g.fillRect(barX, barY, (int) ((barRight - barX) * fraction), 4);
-        g.setFont(new Font(Font.MONOSPACED, Font.BOLD, 14));
+        g.setFont(uiFont(Font.BOLD, 14));
         g.setColor(new Color(238, 242, 239));
         drawUiText(g, formatTime(progress), barX, barY - 5, g.getColor());
         String total = formatTime(duration);
@@ -2627,7 +2655,7 @@ public final class WorldPanel {
     }
 
     private static void paintNowPlayingStatusContent(Graphics2D g, SpotifyClient.Snapshot s) {
-        g.setFont(new Font(Font.SANS_SERIF, Font.PLAIN, 12));
+        g.setFont(uiFont(Font.PLAIN, 12));
         drawReadableText(g, s.playing() ? "● ВОСПРОИЗВЕДЕНИЕ" : "Ⅱ ПАУЗА",
                 nowPlayingCardX0() + 9, nowPlayingStatusBaseline(), new Color(220, 230, 223));
     }
