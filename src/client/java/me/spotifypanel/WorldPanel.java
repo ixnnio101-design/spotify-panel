@@ -499,7 +499,7 @@ public final class WorldPanel {
             case "playback_list_corpus" -> new int[]{0xFF111813, 0xFF29372E};
             case "playlist_icons" -> new int[]{0xFF203B2B, 0xFF1ED760};
             case "body_tracks_from_the_playlist" -> new int[]{0xFF101512, 0xFF2B3930};
-            case "playlist_info" -> new int[]{0xFF34245A, 0xFF66519A};
+            case "playlist_info" -> new int[]{0xFF0A100C, 0xFF202A23};
             case "corpus_info_songs" -> new int[]{0xFF0D120F, 0xFF27342C};
             case "big_icon_of_the_song" -> new int[]{0xFF1B2B21, 0xFF54765E};
             case "song_text" -> new int[]{0xFF151D18, 0xFF344238};
@@ -785,6 +785,11 @@ public final class WorldPanel {
                     iconColors[0], iconColors[1]);
             drawModelPart(material, matrix, cx, centerY, cz, wx, wz, nx, nz, iconPart);
         }
+
+        // A continuous dark backplate sits behind every live UI plane. It hides tiny
+        // gaps between independently raised surfaces and any leftover Blockbench
+        // material colors, while the actual UI remains split into its existing layers.
+        drawPanelBackplate(material, matrix, cx, centerY, cz, wx, wz, nx, nz);
 
         // A transparent live-information layer is mapped to the model's front surface, not screen coordinates.
         drawOverlay(context, matrix, cx, centerY, cz, wx, wz, nx, nz, cameraPos);
@@ -1716,7 +1721,7 @@ public final class WorldPanel {
 
     private static UiRect nowPlayingLyricsRect() {
         int x0 = nowPlayingCardX0() + 6, x1 = nowPlayingCardX1() - 6;
-        int top = nowPlayingStatusRect().bottom() + 4;
+        int top = nowPlayingStatusRect().bottom();
         int bottom = py(2.4) - 4;
         return new UiRect(x0, top, x1 - x0, Math.max(1, bottom - top));
     }
@@ -2674,6 +2679,21 @@ public final class WorldPanel {
     }
 
     // -------------------------------------------------------------------- model geometry
+
+    private static void drawPanelBackplate(VertexConsumer vc, Matrix4f matrix,
+                                           double cx, double cy, double cz,
+                                           double wx, double wz, double nx, double nz) {
+        // This is a single flat quad, positioned in front of the decorative model
+        // elements but behind all dynamic UI planes (whose local X is <= -0.50).
+        double layerX = -0.42;
+        double left = -10.96, right = 10.96;
+        double bottom = 0.08, top = 13.96;
+        Vec3d p0 = modelPoint(layerX, bottom, left, cx, cy, cz, wx, wz, nx, nz);
+        Vec3d p1 = modelPoint(layerX, bottom, right, cx, cy, cz, wx, wz, nx, nz);
+        Vec3d p2 = modelPoint(layerX, top, right, cx, cy, cz, wx, wz, nx, nz);
+        Vec3d p3 = modelPoint(layerX, top, left, cx, cy, cz, wx, wz, nx, nz);
+        drawMaterialQuad(vc, matrix, p0, p1, p2, p3, 0xFF090E0A, nx, 0.0, nz);
+    }
 
     private static void drawModelPart(VertexConsumer vc, Matrix4f matrix,
                                       double cx, double cy, double cz, double wx, double wz, double nx, double nz,
