@@ -290,6 +290,14 @@ public final class WorldPanel {
     private static double panelUpX, panelUpY = 1.0, panelUpZ;
     private static double panelNormalY;
     private static volatile boolean crosshairOnPanel;
+    // Crosshair U is sampled by the existing ray/UV hit test and gently returned to
+    // center after the ray leaves the panel, so edge-aim does not chatter at borders.
+    private static double crosshairAimU = Double.NaN;
+    private static long crosshairAimUpdatedNs;
+    private static double smoothedCrosshairAimU = 0.5;
+    private static boolean crosshairAimSmoothingInitialized;
+    private static long lastCrosshairAimSmoothNs;
+    private static final long CROSSHAIR_AIM_GRACE_NS = 140_000_000L;
     private static double lastPanelWx, lastPanelWz, lastPanelNx, lastPanelNz;
     private static boolean wasLeftDown;
     private static boolean panelWasVisible;
@@ -402,6 +410,7 @@ public final class WorldPanel {
     public static void toggleInteractionMode() {
         if (SpotifyPanelMod.config == null || !SpotifyPanelMod.config.visible) return;
         beginPanelTransformTransition();
+        resetCrosshairAim();
         interactionMode = !interactionMode;
         if (!interactionMode) followPositionInitialized = false;
         if (interactionMode) {
@@ -435,10 +444,37 @@ public final class WorldPanel {
     }
 
     private static double shortestAngleDeltaDegrees(double target, double current) {
-        double delta = (target - current) % 360.0;
-        if (delta <= -180.0) delta += 360.0;
-        else if (delta > 180.0) delta -= 360.0;
-        return delta;
+        return PanelRotationMath.shortestAngleDeltaDegrees(target, current);
+    }
+
+    private static void resetCrosshairAim() {
+        crosshairAimU = Double.NaN;
+        crosshairAimUpdatedNs = 0L;
+        smoothedCrosshairAimU = 0.5;
+        crosshairAimSmoothingInitialized = false;
+        lastCrosshairAimSmoothNs = 0L;
+    }
+
+    private static double updateSmoothedCrosshairAim(long now) {
+        boolean freshAim = Double.isFinite(crosshairAimU)
+                && crosshairAimUpdatedNs > 0L
+                && now - crosshairAimUpdatedNs <= CROSSHAIR_AIM_GRACE_NS;
+        double targetU = freshAim
+                ? Math.max(0.0, Math.min(1.0, crosshairAimU))
+                : 0.5;
+
+        if (!crosshairAimSmoothingInitialized) {
+            smoothedCrosshairAimU = targetU;
+            crosshairAimSmoothingInitialized = true;
+        } else {
+            double dt = Math.min(0.1, Math.max(0.0,
+                    (now - lastCrosshairAimSmoothNs) / 1_000_000_000.0));
+            double response = freshAim ? 24.0 : 16.0;
+            smoothedCrosshairAimU += (targetU - smoothedCrosshairAimU)
+                    * (1.0 - Math.exp(-dt * response));
+        }
+        lastCrosshairAimSmoothNs = now;
+        return smoothedCrosshairAimU;
     }
 
     private static void beginPanelTransformTransition() {
@@ -450,8 +486,8 @@ public final class WorldPanel {
         panelTransitionFromPitch = lastRenderedPanelPitch;
         panelTransitionTargetYawInitialized = false;
         if (interactionMode) {
-            panelTransitionTargetYaw = panelTransitionFromYaw
-                    + shortestAngleDeltaDegrees(smoothedBodyYaw, panelTransitionFromYaw);
+            panelTransitionTargetYaw = PanelRotationMath.unwrapNear(
+                    panelTransitionFromYaw, smoothedBodyYaw);
             panelTransitionTargetYawInitialized = true;
         }
         panelTransformTransitionStartNs = System.nanoTime();
@@ -606,9 +642,12 @@ public final class WorldPanel {
                 // This avoids inheriting a stale camera/body angle after a rapid turn.
                 double initialToPlayerX = body.x - lockedX;
                 double initialToPlayerZ = body.z - lockedZ;
-                lockedFacingYaw = Math.hypot(initialToPlayerX, initialToPlayerZ) > 1.0e-4
+                double wrappedInitialYaw = Math.hypot(initialToPlayerX, initialToPlayerZ) > 1.0e-4
                         ? Math.toDegrees(Math.atan2(initialToPlayerX, -initialToPlayerZ))
                         : targetBodyYaw;
+                double yawReference = renderedTransformInitialized
+                        ? lastRenderedPanelYaw : smoothedBodyYaw;
+                lockedFacingYaw = PanelRotationMath.unwrapNear(yawReference, wrappedInitialYaw);
                 lockedPitch = 0.0;
 
                 lockedFacingInitialized = true;
@@ -623,7 +662,22 @@ public final class WorldPanel {
             double facingDt = Math.min(0.1, Math.max(0.0,
                     (now - lastLockedFacingNs) / 1_000_000_000.0));
             if (horizontalDistance > 1.0e-4) {
-                double targetFacingYaw = Math.toDegrees(Math.atan2(toPlayerX, -toPlayerZ));
+                double wrappedTargetFacingYaw = Math.toDegrees(Math.atan2(toPlayerX, -toPlayerZ));
+                double targetFacingYaw = PanelRotationMath.unwrapNear(
+                        lockedFacingYaw, wrappedTargetFacingYaw);
+
+                double aimU = updateSmoothedCrosshairAim(now);
+                if (horizontalDistance <= 2.0 && Math.abs(aimU - 0.5) > 0.015) {
+                    double edgeDistanceFactor = Math.max(0.0, Math.min(1.0,
+                            (2.0 - horizontalDistance) / 1.5));
+                    double edgeReaction = 0.45 + 0.15 * edgeDistanceFactor;
+                    double edgeMaxAngle = 18.0 + 15.0 * edgeDistanceFactor;
+                    targetFacingYaw = PanelRotationMath.edgeAimTargetYaw(
+                            targetFacingYaw, lockedFacingYaw,
+                            lockedX, lockedZ, cameraPos.x, cameraPos.z,
+                            MODEL_WIDTH, aimU, edgeMaxAngle, edgeReaction);
+                }
+
                 if (!lockedFacingInitialized) {
                     lockedFacingYaw = targetFacingYaw;
                     lockedFacingInitialized = true;
@@ -672,11 +726,9 @@ public final class WorldPanel {
             cz = panelTransitionFromZ + (cz - panelTransitionFromZ) * eased;
 
             if (!panelTransitionTargetYawInitialized) {
-                panelTransitionTargetYaw = panelYaw;
+                panelTransitionTargetYaw = PanelRotationMath.unwrapNear(
+                        panelTransitionFromYaw, panelYaw);
                 panelTransitionTargetYawInitialized = true;
-            } else {
-                panelTransitionTargetYaw += shortestAngleDeltaDegrees(
-                        panelYaw, panelTransitionTargetYaw);
             }
             panelYaw = panelTransitionFromYaw
                     + (panelTransitionTargetYaw - panelTransitionFromYaw) * eased;
@@ -2963,6 +3015,7 @@ public final class WorldPanel {
                                     List<SpotifyClient.Item> items) {
         boolean chatOpen = mc.currentScreen instanceof ChatScreen;
         boolean crosshairInput = interactionMode && mc.currentScreen == null;
+        if (!crosshairInput) resetCrosshairAim();
         boolean inputAvailable = chatOpen || crosshairInput;
         long windowHandle = mc.getWindow().getHandle();
         boolean down = inputAvailable
@@ -2973,6 +3026,7 @@ public final class WorldPanel {
         // When neither chat input nor panel interaction is active, preserve vanilla mouse control.
         if (!inputAvailable) {
             crosshairOnPanel = false;
+            resetCrosshairAim();
 
             searchFocused = false;
             finishSeekDrag(SpotifyPanelMod.spotify);
@@ -3029,6 +3083,13 @@ public final class WorldPanel {
         }
         boolean insidePanel = uv[0] >= 0.0 && uv[0] <= 1.0 && uv[1] >= 0.0 && uv[1] <= 1.0;
         crosshairOnPanel = crosshairInput && insidePanel;
+        if (crosshairInput && insidePanel && dragMode == DRAG_NONE) {
+            crosshairAimU = uv[0];
+            crosshairAimUpdatedNs = System.nanoTime();
+        } else {
+            crosshairAimU = Double.NaN;
+            crosshairAimUpdatedNs = 0L;
+        }
 
         if (crosshairInput && !insidePanel && dragMode == DRAG_NONE) {
             wasLeftDown = down;
