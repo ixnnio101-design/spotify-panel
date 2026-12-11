@@ -283,11 +283,12 @@ public final class WorldPanel {
     private static double lastRenderedPanelYaw, lastRenderedPanelPitch;
     private static double panelTransitionFromX, panelTransitionFromY, panelTransitionFromZ;
     private static double panelTransitionFromYaw, panelTransitionFromPitch;
+    private static double panelTransitionTargetYaw;
+    private static boolean panelTransitionTargetYawInitialized;
 
     // The panel basis is updated with the close-range pitch and shared by rendering and hit-testing.
     private static double panelUpX, panelUpY = 1.0, panelUpZ;
     private static double panelNormalY;
-    private static double crosshairAimU = Double.NaN;
     private static volatile boolean crosshairOnPanel;
     private static double lastPanelWx, lastPanelWz, lastPanelNx, lastPanelNz;
     private static boolean wasLeftDown;
@@ -403,7 +404,7 @@ public final class WorldPanel {
             lockedPositionSet = false;
             lockedFacingInitialized = false;
             lockedPitch = 0.0;
-            crosshairAimU = Double.NaN;
+
             panelUpX = 0.0;
             panelUpY = 1.0;
             panelUpZ = 0.0;
@@ -414,7 +415,7 @@ public final class WorldPanel {
             lockedPositionSet = false;
             lockedFacingInitialized = false;
             lockedPitch = 0.0;
-            crosshairAimU = Double.NaN;
+
             panelUpX = 0.0;
             panelUpY = 1.0;
             panelUpZ = 0.0;
@@ -428,6 +429,13 @@ public final class WorldPanel {
         }
     }
 
+    private static double shortestAngleDeltaDegrees(double target, double current) {
+        double delta = (target - current) % 360.0;
+        if (delta <= -180.0) delta += 360.0;
+        else if (delta > 180.0) delta -= 360.0;
+        return delta;
+    }
+
     private static void beginPanelTransformTransition() {
         if (!renderedTransformInitialized) return;
         panelTransitionFromX = lastRenderedPanelX;
@@ -435,6 +443,12 @@ public final class WorldPanel {
         panelTransitionFromZ = lastRenderedPanelZ;
         panelTransitionFromYaw = lastRenderedPanelYaw;
         panelTransitionFromPitch = lastRenderedPanelPitch;
+        panelTransitionTargetYawInitialized = false;
+        if (interactionMode) {
+            panelTransitionTargetYaw = panelTransitionFromYaw
+                    + shortestAngleDeltaDegrees(smoothedBodyYaw, panelTransitionFromYaw);
+            panelTransitionTargetYawInitialized = true;
+        }
         panelTransformTransitionStartNs = System.nanoTime();
         panelTransformTransitionActive = true;
     }
@@ -542,7 +556,7 @@ public final class WorldPanel {
             bodyYawInitialized = true;
         } else {
             double yawDt = Math.min(0.1, Math.max(0.0, (now - lastBodyYawUpdateNs) / 1_000_000_000.0));
-            double yawError = ((targetBodyYaw - smoothedBodyYaw + 540.0) % 360.0) - 180.0;
+            double yawError = shortestAngleDeltaDegrees(targetBodyYaw, smoothedBodyYaw);
             smoothedBodyYaw += yawError * (1.0 - Math.exp(-yawDt * 24.0));
         }
         lastBodyYawUpdateNs = now;
@@ -591,7 +605,7 @@ public final class WorldPanel {
                         ? Math.toDegrees(Math.atan2(initialToPlayerX, -initialToPlayerZ))
                         : targetBodyYaw;
                 lockedPitch = 0.0;
-                crosshairAimU = Double.NaN;
+
                 lockedFacingInitialized = true;
                 lastLockedFacingNs = now;
             }
@@ -603,51 +617,23 @@ public final class WorldPanel {
             double horizontalDistance = Math.hypot(toPlayerX, toPlayerZ);
             double facingDt = Math.min(0.1, Math.max(0.0,
                     (now - lastLockedFacingNs) / 1_000_000_000.0));
-            // Keep the normal facing response unchanged at every distance.
-            // The 2-block threshold controls edge response and pitch, not follow speed.
-            double yawFollowFactor = 1.0;
-            boolean edgeAimActive = Double.isFinite(crosshairAimU) && horizontalDistance <= 2.0;
-            double edgeDistanceFactor = Math.max(0.0, Math.min(1.0,
-                    (2.0 - horizontalDistance) / 1.5));
-            // At 2 blocks the edge response starts at 45% / 18 degrees.
-            // It rises smoothly to 60% / 33 degrees by 0.5 blocks, then stays capped.
-            double edgeReaction = 0.45 + 0.15 * edgeDistanceFactor;
-            double edgeMaxAngle = 18.0 + 15.0 * edgeDistanceFactor;
             if (horizontalDistance > 1.0e-4) {
                 double targetFacingYaw = Math.toDegrees(Math.atan2(toPlayerX, -toPlayerZ));
-
-                // When the crosshair is on the panel, bias the facing direction
-                // toward the camera-to-aimed-point line. At 2 blocks the response
-                // is already 45%; it becomes stronger as the player gets closer.
-                if (edgeAimActive) {
-                    double currentYawRad = Math.toRadians(lockedFacingYaw);
-                    double edgeWx = -Math.cos(currentYawRad);
-                    double edgeWz = -Math.sin(currentYawRad);
-                    double aimedLocalX = (crosshairAimU - 0.5) * MODEL_WIDTH;
-                    double edgeToCameraX = cameraPos.x - (lockedX + edgeWx * aimedLocalX);
-                    double edgeToCameraZ = cameraPos.z - (lockedZ + edgeWz * aimedLocalX);
-                    double edgeFacingYaw = Math.toDegrees(Math.atan2(edgeToCameraX, -edgeToCameraZ));
-                    double edgeYawError = ((edgeFacingYaw - targetFacingYaw + 540.0) % 360.0) - 180.0;
-                    targetFacingYaw += Math.max(-edgeMaxAngle, Math.min(edgeMaxAngle,
-                            edgeYawError * edgeReaction));
-                }
-
                 if (!lockedFacingInitialized) {
                     lockedFacingYaw = targetFacingYaw;
                     lockedFacingInitialized = true;
                 } else {
-                    double facingError = ((targetFacingYaw - lockedFacingYaw + 540.0) % 360.0) - 180.0;
-                    double facingResponseFactor = Math.max(yawFollowFactor,
-                            edgeAimActive ? 0.45 : 0.0);
-                    double yawResponse = 1.0 - Math.exp(-facingDt * 16.0 * facingResponseFactor);
+                    double facingError = shortestAngleDeltaDegrees(targetFacingYaw, lockedFacingYaw);
+                    double yawResponse = 1.0 - Math.exp(-facingDt * 16.0);
                     lockedFacingYaw += facingError * yawResponse;
                 }
             }
 
-            // Locked vertical tilt switches on at exactly 2 blocks.
-            // Below that distance it uses the normal camera-relative angle directly.
+            // Use the interpolated body eye position rather than cameraPos. The latter
+            // contains vanilla walking bob, which otherwise fed vertical jitter into pitch.
+            double playerEyeY = body.y + player.getEyeHeight(player.getPose());
             double closeFactor = horizontalDistance <= 2.0 ? 1.0 : 0.0;
-            double targetPitch = Math.atan2(cameraPos.y - lockedY, Math.max(0.25, horizontalDistance))
+            double targetPitch = Math.atan2(playerEyeY - lockedY, Math.max(0.25, horizontalDistance))
                     * closeFactor * 1.20;
             targetPitch = Math.max(Math.toRadians(-28.0),
                     Math.min(Math.toRadians(28.0), targetPitch));
@@ -680,11 +666,21 @@ public final class WorldPanel {
                     + Math.sin(Math.PI * eased) * 0.10;
             cz = panelTransitionFromZ + (cz - panelTransitionFromZ) * eased;
 
-            double yawDelta = ((panelYaw - panelTransitionFromYaw + 540.0) % 360.0) - 180.0;
-            panelYaw = panelTransitionFromYaw + yawDelta * eased;
+            if (!panelTransitionTargetYawInitialized) {
+                panelTransitionTargetYaw = panelYaw;
+                panelTransitionTargetYawInitialized = true;
+            } else {
+                panelTransitionTargetYaw += shortestAngleDeltaDegrees(
+                        panelYaw, panelTransitionTargetYaw);
+            }
+            panelYaw = panelTransitionFromYaw
+                    + (panelTransitionTargetYaw - panelTransitionFromYaw) * eased;
             panelPitch = panelTransitionFromPitch + (panelPitch - panelTransitionFromPitch) * eased;
 
-            if (progress >= 1.0) panelTransformTransitionActive = false;
+            if (progress >= 1.0) {
+                panelTransformTransitionActive = false;
+                panelTransitionTargetYawInitialized = false;
+            }
         }
 
         lastRenderedPanelX = cx;
@@ -2942,7 +2938,7 @@ public final class WorldPanel {
         // When neither chat input nor panel interaction is active, preserve vanilla mouse control.
         if (!inputAvailable) {
             crosshairOnPanel = false;
-            crosshairAimU = Double.NaN;
+
             searchFocused = false;
             finishSeekDrag(SpotifyPanelMod.spotify);
             dragMode = DRAG_NONE;
@@ -2961,7 +2957,7 @@ public final class WorldPanel {
         Vec3d ray = mouseRay(mc, mx, my, sw, sh);
         if (ray == null) {
             crosshairOnPanel = false;
-            if (crosshairInput) crosshairAimU = Double.NaN;
+
             if (released) {
                 finishSeekDrag(SpotifyPanelMod.spotify);
                 dragMode = DRAG_NONE;
@@ -2986,7 +2982,7 @@ public final class WorldPanel {
         }
         if (uv == null) {
             crosshairOnPanel = false;
-            if (crosshairInput) crosshairAimU = Double.NaN;
+
             if (released) {
                 finishSeekDrag(SpotifyPanelMod.spotify);
                 dragMode = DRAG_NONE;
@@ -2998,7 +2994,7 @@ public final class WorldPanel {
         }
         boolean insidePanel = uv[0] >= 0.0 && uv[0] <= 1.0 && uv[1] >= 0.0 && uv[1] <= 1.0;
         crosshairOnPanel = crosshairInput && insidePanel;
-        crosshairAimU = crosshairInput && insidePanel ? uv[0] : Double.NaN;
+
         if (crosshairInput && !insidePanel && dragMode == DRAG_NONE) {
             wasLeftDown = down;
             return;
