@@ -67,7 +67,7 @@ public class PanelRotationMathTest {
                         double.class, double.class, double.class,
                         double.class, double.class, double.class
                 },
-                720.0, 0.0, 0.0, 1.0, -2.0, 2.0, 0.5, 15.0, 1.0);
+                720.0, 0.0, 0.0, 0.0, -2.0, 2.0, 0.5, 15.0, 1.0);
 
         assertEquals(720.0, target, 1.0e-6);
     }
