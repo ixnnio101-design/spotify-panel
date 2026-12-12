@@ -29,7 +29,9 @@ public class WorldPanelSearchLayerTest {
             Method contentRectMethod = panel.getDeclaredMethod("contentRect");
             contentRectMethod.setAccessible(true);
             Object contentRect = contentRectMethod.invoke(null);
-            double contentLayerX = panel.getDeclaredField("CONTENT_LAYER_X").getDouble(null);
+            Field contentLayerField = panel.getDeclaredField("CONTENT_LAYER_X");
+            contentLayerField.setAccessible(true);
+            double contentLayerX = contentLayerField.getDouble(null);
 
             Object contentSurface = null;
             int overlappingSurfaces = 0;
