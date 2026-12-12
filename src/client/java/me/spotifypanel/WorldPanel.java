@@ -52,6 +52,7 @@ import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.util.OptionalDouble;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -59,6 +60,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Consumer;
+import java.util.regex.Pattern;
 
 /**
  * Renders the user's flat, layered Blockbench Spotify panel in world space.
@@ -83,7 +85,7 @@ public final class WorldPanel {
     private static final double MODEL_WIDTH = 1.82 * 22.0 / 20.0;
     // Previous Y scale was 1.20 / 13.0 world units per Blockbench unit.
     // The new 14-unit body is therefore slightly shorter, matching the supplied geometry.
-    // The model is intentionally a thin, layered plane, not a set of extruded boxes.
+    // The panel keeps its original thin, layered Blockbench plane geometry.
     private static final double MODEL_Z_SCALE = MODEL_WIDTH / 22.0;
     private static final double MODEL_DEPTH_SCALE = MODEL_WIDTH / 22.0;
     private static final double MODEL_Y_SCALE = 1.20 / 13.0;
@@ -98,7 +100,16 @@ public final class WorldPanel {
 
     private static final Identifier MATERIAL_TEXTURE_ID = Identifier.of("spotify-panel", "textures/misc/panel_material.png");
     private static final Identifier OVERLAY_TEXTURE_ID = Identifier.of("spotify-panel", "dynamic/model_overlay");
+    private static final Identifier DEPTH_SHADOW_TEXTURE_ID = Identifier.of("spotify-panel", "dynamic/panel_depth_shadow");
+    private static final Identifier AMBIENT_GLOW_TEXTURE_ID = Identifier.of("spotify-panel", "dynamic/panel_ambient_glow");
     private static NativeImageBackedTexture overlayTexture;
+    private static NativeImageBackedTexture depthShadowTexture;
+    private static NativeImageBackedTexture ambientGlowTexture;
+    private static boolean depthShadowInitialized;
+    private static boolean ambientGlowInitialized;
+    // Library snapshots are immutable, so the key index only needs rebuilding when the list instance changes.
+    private static List<SpotifyClient.LibraryEntry> indexedLibraryRef;
+    private static Map<String, SpotifyClient.LibraryEntry> indexedLibraryByKey = Map.of();
     // Overlay is retained in memory and only dirty UI regions are repainted/uploaded.
     // The 3D quad still renders every world frame; this cache only controls texture work.
     private static boolean overlayInitialized;
@@ -137,8 +148,56 @@ public final class WorldPanel {
     private static double lyricsTransitionFromPosition = Double.NaN;
     private static double lyricsTransitionToPosition = Double.NaN;
     private static List<WrappedLyricLine> wrappedSyncedLyrics = List.of();
-    private static final Font LYRICS_NORMAL_FONT = new Font(Font.SANS_SERIF, Font.PLAIN, 11);
-    private static final Font LYRICS_ACTIVE_FONT = new Font(Font.SANS_SERIF, Font.BOLD, 14);
+    private static int[] firstWrappedIndexBySource = new int[0];
+    private static final Pattern LYRICS_LINE_BREAK_PATTERN = Pattern.compile("\\n");
+    private static final Pattern LYRICS_WORD_SEPARATOR_PATTERN = Pattern.compile("\\s+");
+    // Onest is an open-licensed neo-grotesque with extensive Cyrillic coverage.
+    // CI creates static weight instances from the bundled variable source because Java AWT
+    // does not expose OpenType variation-axis coordinates on the project's runtime JDK.
+    // All font files are distributed under the SIL Open Font License (see fonts/OFL.txt).
+    private static final Font UI_FONT_REGULAR = loadUiFont("Onest-Regular.ttf", Font.PLAIN);
+    private static final Font UI_FONT_SEMIBOLD = loadUiFont("Onest-SemiBold.ttf", Font.BOLD);
+    private static final Font UI_FONT_BOLD = loadUiFont("Onest-Bold.ttf", Font.BOLD);
+
+    private static Font loadUiFont(String fileName, int fallbackStyle) {
+        String resource = "/assets/spotify-panel/fonts/" + fileName;
+        Font font = tryLoadUiFont(resource);
+        if (font != null) {
+            return font;
+        }
+
+        // Local IDE builds may skip the font-instancing helper. Keep the panel readable by
+        // loading the bundled variable source and letting AWT synthesize the requested style.
+        String variableResource = "/assets/spotify-panel/fonts/Onest-Variable.ttf";
+        font = tryLoadUiFont(variableResource);
+        if (font != null) {
+            return fallbackStyle == Font.PLAIN ? font : font.deriveFont(fallbackStyle);
+        }
+
+        System.err.println("[SpotifyPanel] Could not load bundled UI font: " + resource);
+        return new Font(Font.SANS_SERIF, fallbackStyle, 12);
+    }
+
+    private static Font tryLoadUiFont(String resource) {
+        try (InputStream input = WorldPanel.class.getResourceAsStream(resource)) {
+            return input == null ? null : Font.createFont(Font.TRUETYPE_FONT, input);
+        } catch (Exception e) {
+            System.err.println("[SpotifyPanel] Could not read UI font " + resource + ": " + e.getMessage());
+            return null;
+        }
+    }
+
+    private static Font uiFont(int style, int size) {
+        Font base = (style & Font.BOLD) != 0 ? UI_FONT_SEMIBOLD : UI_FONT_REGULAR;
+        return base.deriveFont((float) size);
+    }
+
+    private static Font uiFontBold(int size) {
+        return UI_FONT_BOLD.deriveFont((float) size);
+    }
+
+    private static final Font LYRICS_NORMAL_FONT = uiFont(Font.PLAIN, 11);
+    private static final Font LYRICS_ACTIVE_FONT = uiFont(Font.BOLD, 14);
     private static final long LYRICS_ANIMATION_FRAME_NS = 8_333_333L; // up to 120 Hz
     private static long paintedProgressSecond = Long.MIN_VALUE;
     private static long lastProgressRegionPaintNs;
@@ -224,18 +283,32 @@ public final class WorldPanel {
     private static double lastRenderedPanelYaw, lastRenderedPanelPitch;
     private static double panelTransitionFromX, panelTransitionFromY, panelTransitionFromZ;
     private static double panelTransitionFromYaw, panelTransitionFromPitch;
+    private static double panelTransitionTargetYaw;
+    private static boolean panelTransitionTargetYawInitialized;
 
     // The panel basis is updated with the close-range pitch and shared by rendering and hit-testing.
     private static double panelUpX, panelUpY = 1.0, panelUpZ;
     private static double panelNormalY;
-    private static double crosshairAimU = Double.NaN;
     private static volatile boolean crosshairOnPanel;
+    // Crosshair U is sampled by the existing ray/UV hit test and gently returned to
+    // center after the ray leaves the panel, so edge-aim does not chatter at borders.
+    private static double crosshairAimU = Double.NaN;
+    private static long crosshairAimUpdatedNs;
+    private static double smoothedCrosshairAimU = 0.5;
+    private static boolean crosshairAimSmoothingInitialized;
+    private static long lastCrosshairAimSmoothNs;
+    private static final long CROSSHAIR_AIM_GRACE_NS = 140_000_000L;
     private static double lastPanelWx, lastPanelWz, lastPanelNx, lastPanelNz;
     private static boolean wasLeftDown;
     private static boolean panelWasVisible;
     private static boolean bodyYawInitialized;
     private static double smoothedBodyYaw;
     private static long lastBodyYawUpdateNs;
+    // A small positional spring prevents the panel from looking rigidly attached to
+    // the player while keeping its anchor stable enough for interaction.
+    private static boolean followPositionInitialized;
+    private static double smoothedFollowX, smoothedFollowY, smoothedFollowZ;
+    private static long lastFollowPositionNs;
     private static final int DRAG_NONE = 0, DRAG_SEEK = 1, DRAG_VOLUME = 2;
     private static int dragMode = DRAG_NONE;
     private static long lastDragSeekMs = -1;
@@ -256,6 +329,8 @@ public final class WorldPanel {
     private static boolean progressVisualInitialized;
     private static String displayedProgressTrackUri = "";
     private static final Map<String, Double> playingHighlightAlpha = new HashMap<>();
+    private static final TrackUriMembershipCache<SpotifyClient.Item> TRACK_URI_LOOKUP =
+            new TrackUriMembershipCache<>();
     // Debounce playback URI changes: brief empty/stale API snapshots during track transitions
     // must not make the green playing-row highlight flicker or disappear.
     private static String stablePlayingTrackUri = "";
@@ -297,6 +372,26 @@ public final class WorldPanel {
         int bottom() { return y + height; }
     }
 
+    private record OverlaySurface(UiRect region, double modelX) {}
+    private record ViewLighting(double facing, double side, double vertical) {}
+
+    // Every visible group is still one flat quad. The depth offsets only separate
+    // planes; they never create a cuboid, bevel, extrusion, or side face.
+    private static final double DEPTH_SHADOW_LOCAL_X = -0.34;
+    private static final double AMBIENT_GLOW_LOCAL_X = 0.22;
+    private static final double CONTENT_LAYER_X = -0.50;
+    private static final double PLAYLIST_HEADER_LAYER_X = -0.66;
+    private static final double SIDEBAR_LAYER_X = -0.70;
+    private static final double BOTTOM_PLAYER_LAYER_X = -0.74;
+    private static final double NOW_PLAYING_LAYER_X = -0.82;
+    private static final double SEARCH_LAYER_X = -0.90;
+    private static final double PLAYLIST_COVER_LAYER_X = -0.98;
+    private static final double LYRICS_LAYER_X = -1.02;
+    private static final double BOTTOM_COVER_LAYER_X = -1.10;
+    private static final double NOW_PLAYING_COVER_LAYER_X = -1.14;
+    private static final List<OverlaySurface> OVERLAY_SURFACES = createOverlaySurfaces();
+    private static final List<OverlaySurface> SHADOW_SURFACES = OVERLAY_SURFACES;
+
     public static void register() {
         if (!ENABLED) return;
         WorldRenderEvents.BEFORE_TRANSLUCENT.register(WorldPanel::draw);
@@ -309,13 +404,15 @@ public final class WorldPanel {
     public static void toggleInteractionMode() {
         if (SpotifyPanelMod.config == null || !SpotifyPanelMod.config.visible) return;
         beginPanelTransformTransition();
+        resetCrosshairAim();
         interactionMode = !interactionMode;
+        if (!interactionMode) followPositionInitialized = false;
         if (interactionMode) {
             lockCapturePending = true;
             lockedPositionSet = false;
             lockedFacingInitialized = false;
             lockedPitch = 0.0;
-            crosshairAimU = Double.NaN;
+
             panelUpX = 0.0;
             panelUpY = 1.0;
             panelUpZ = 0.0;
@@ -326,7 +423,7 @@ public final class WorldPanel {
             lockedPositionSet = false;
             lockedFacingInitialized = false;
             lockedPitch = 0.0;
-            crosshairAimU = Double.NaN;
+
             panelUpX = 0.0;
             panelUpY = 1.0;
             panelUpZ = 0.0;
@@ -340,6 +437,40 @@ public final class WorldPanel {
         }
     }
 
+    private static double shortestAngleDeltaDegrees(double target, double current) {
+        return PanelRotationMath.shortestAngleDeltaDegrees(target, current);
+    }
+
+    private static void resetCrosshairAim() {
+        crosshairAimU = Double.NaN;
+        crosshairAimUpdatedNs = 0L;
+        smoothedCrosshairAimU = 0.5;
+        crosshairAimSmoothingInitialized = false;
+        lastCrosshairAimSmoothNs = 0L;
+    }
+
+    private static double updateSmoothedCrosshairAim(long now) {
+        boolean freshAim = Double.isFinite(crosshairAimU)
+                && crosshairAimUpdatedNs > 0L
+                && now - crosshairAimUpdatedNs <= CROSSHAIR_AIM_GRACE_NS;
+        double targetU = freshAim
+                ? Math.max(0.0, Math.min(1.0, crosshairAimU))
+                : 0.5;
+
+        if (!crosshairAimSmoothingInitialized) {
+            smoothedCrosshairAimU = targetU;
+            crosshairAimSmoothingInitialized = true;
+        } else {
+            double dt = Math.min(0.1, Math.max(0.0,
+                    (now - lastCrosshairAimSmoothNs) / 1_000_000_000.0));
+            double response = freshAim ? 24.0 : 16.0;
+            smoothedCrosshairAimU += (targetU - smoothedCrosshairAimU)
+                    * (1.0 - Math.exp(-dt * response));
+        }
+        lastCrosshairAimSmoothNs = now;
+        return smoothedCrosshairAimU;
+    }
+
     private static void beginPanelTransformTransition() {
         if (!renderedTransformInitialized) return;
         panelTransitionFromX = lastRenderedPanelX;
@@ -347,6 +478,12 @@ public final class WorldPanel {
         panelTransitionFromZ = lastRenderedPanelZ;
         panelTransitionFromYaw = lastRenderedPanelYaw;
         panelTransitionFromPitch = lastRenderedPanelPitch;
+        panelTransitionTargetYawInitialized = false;
+        if (interactionMode) {
+            panelTransitionTargetYaw = PanelRotationMath.unwrapNear(
+                    panelTransitionFromYaw, smoothedBodyYaw);
+            panelTransitionTargetYawInitialized = true;
+        }
         panelTransformTransitionStartNs = System.nanoTime();
         panelTransformTransitionActive = true;
     }
@@ -397,7 +534,7 @@ public final class WorldPanel {
             case "playback_list_corpus" -> new int[]{0xFF111813, 0xFF29372E};
             case "playlist_icons" -> new int[]{0xFF203B2B, 0xFF1ED760};
             case "body_tracks_from_the_playlist" -> new int[]{0xFF101512, 0xFF2B3930};
-            case "playlist_info" -> new int[]{0xFF34245A, 0xFF66519A};
+            case "playlist_info" -> new int[]{0xFF0A100C, 0xFF202A23};
             case "corpus_info_songs" -> new int[]{0xFF0D120F, 0xFF27342C};
             case "big_icon_of_the_song" -> new int[]{0xFF1B2B21, 0xFF54765E};
             case "song_text" -> new int[]{0xFF151D18, 0xFF344238};
@@ -418,6 +555,7 @@ public final class WorldPanel {
             panelWasVisible = false;
             renderedTransformInitialized = false;
             panelTransformTransitionActive = false;
+            followPositionInitialized = false;
             crosshairOnPanel = false;
             if (SpotifyPanelMod.spotify != null) SpotifyPanelMod.spotify.setVisibleSelection(null);
             wasLeftDown = false;
@@ -453,7 +591,7 @@ public final class WorldPanel {
             bodyYawInitialized = true;
         } else {
             double yawDt = Math.min(0.1, Math.max(0.0, (now - lastBodyYawUpdateNs) / 1_000_000_000.0));
-            double yawError = ((targetBodyYaw - smoothedBodyYaw + 540.0) % 360.0) - 180.0;
+            double yawError = shortestAngleDeltaDegrees(targetBodyYaw, smoothedBodyYaw);
             smoothedBodyYaw += yawError * (1.0 - Math.exp(-yawDt * 24.0));
         }
         lastBodyYawUpdateNs = now;
@@ -464,6 +602,26 @@ public final class WorldPanel {
         double cx = body.x + followFx * AHEAD;
         double cz = body.z + followFz * AHEAD;
         double centerY = body.y + 1.28;
+
+        if (!interactionMode) {
+            if (!followPositionInitialized) {
+                smoothedFollowX = cx;
+                smoothedFollowY = centerY;
+                smoothedFollowZ = cz;
+                followPositionInitialized = true;
+            } else {
+                double followDt = Math.min(0.1, Math.max(0.0,
+                        (now - lastFollowPositionNs) / 1_000_000_000.0));
+                double followEase = 1.0 - Math.exp(-followDt * 30.0);
+                smoothedFollowX += (cx - smoothedFollowX) * followEase;
+                smoothedFollowY += (centerY - smoothedFollowY) * followEase;
+                smoothedFollowZ += (cz - smoothedFollowZ) * followEase;
+            }
+            lastFollowPositionNs = now;
+            cx = smoothedFollowX;
+            centerY = smoothedFollowY + Math.sin(now / 1_000_000_000.0 * 0.85) * 0.008;
+            cz = smoothedFollowZ;
+        }
 
         double panelYaw = smoothedBodyYaw;
         if (interactionMode) {
@@ -478,11 +636,14 @@ public final class WorldPanel {
                 // This avoids inheriting a stale camera/body angle after a rapid turn.
                 double initialToPlayerX = body.x - lockedX;
                 double initialToPlayerZ = body.z - lockedZ;
-                lockedFacingYaw = Math.hypot(initialToPlayerX, initialToPlayerZ) > 1.0e-4
+                double wrappedInitialYaw = Math.hypot(initialToPlayerX, initialToPlayerZ) > 1.0e-4
                         ? Math.toDegrees(Math.atan2(initialToPlayerX, -initialToPlayerZ))
                         : targetBodyYaw;
+                double yawReference = renderedTransformInitialized
+                        ? lastRenderedPanelYaw : smoothedBodyYaw;
+                lockedFacingYaw = PanelRotationMath.unwrapNear(yawReference, wrappedInitialYaw);
                 lockedPitch = 0.0;
-                crosshairAimU = Double.NaN;
+
                 lockedFacingInitialized = true;
                 lastLockedFacingNs = now;
             }
@@ -494,51 +655,38 @@ public final class WorldPanel {
             double horizontalDistance = Math.hypot(toPlayerX, toPlayerZ);
             double facingDt = Math.min(0.1, Math.max(0.0,
                     (now - lastLockedFacingNs) / 1_000_000_000.0));
-            // Keep the normal facing response unchanged at every distance.
-            // The 2-block threshold controls edge response and pitch, not follow speed.
-            double yawFollowFactor = 1.0;
-            boolean edgeAimActive = Double.isFinite(crosshairAimU) && horizontalDistance <= 2.0;
-            double edgeDistanceFactor = Math.max(0.0, Math.min(1.0,
-                    (2.0 - horizontalDistance) / 1.5));
-            // At 2 blocks the edge response starts at 45% / 18 degrees.
-            // It rises smoothly to 60% / 33 degrees by 0.5 blocks, then stays capped.
-            double edgeReaction = 0.45 + 0.15 * edgeDistanceFactor;
-            double edgeMaxAngle = 18.0 + 15.0 * edgeDistanceFactor;
             if (horizontalDistance > 1.0e-4) {
-                double targetFacingYaw = Math.toDegrees(Math.atan2(toPlayerX, -toPlayerZ));
+                double wrappedTargetFacingYaw = Math.toDegrees(Math.atan2(toPlayerX, -toPlayerZ));
+                double targetFacingYaw = PanelRotationMath.unwrapNear(
+                        lockedFacingYaw, wrappedTargetFacingYaw);
 
-                // When the crosshair is on the panel, bias the facing direction
-                // toward the camera-to-aimed-point line. At 2 blocks the response
-                // is already 45%; it becomes stronger as the player gets closer.
-                if (edgeAimActive) {
-                    double currentYawRad = Math.toRadians(lockedFacingYaw);
-                    double edgeWx = -Math.cos(currentYawRad);
-                    double edgeWz = -Math.sin(currentYawRad);
-                    double aimedLocalX = (crosshairAimU - 0.5) * MODEL_WIDTH;
-                    double edgeToCameraX = cameraPos.x - (lockedX + edgeWx * aimedLocalX);
-                    double edgeToCameraZ = cameraPos.z - (lockedZ + edgeWz * aimedLocalX);
-                    double edgeFacingYaw = Math.toDegrees(Math.atan2(edgeToCameraX, -edgeToCameraZ));
-                    double edgeYawError = ((edgeFacingYaw - targetFacingYaw + 540.0) % 360.0) - 180.0;
-                    targetFacingYaw += Math.max(-edgeMaxAngle, Math.min(edgeMaxAngle,
-                            edgeYawError * edgeReaction));
+                double aimU = updateSmoothedCrosshairAim(now);
+                if (horizontalDistance <= 2.0 && Math.abs(aimU - 0.5) > 0.015) {
+                    double edgeDistanceFactor = Math.max(0.0, Math.min(1.0,
+                            (2.0 - horizontalDistance) / 1.5));
+                    double edgeReaction = 0.45 + 0.15 * edgeDistanceFactor;
+                    double edgeMaxAngle = 18.0 + 15.0 * edgeDistanceFactor;
+                    targetFacingYaw = PanelRotationMath.edgeAimTargetYaw(
+                            targetFacingYaw, lockedFacingYaw,
+                            lockedX, lockedZ, cameraPos.x, cameraPos.z,
+                            MODEL_WIDTH, aimU, edgeMaxAngle, edgeReaction);
                 }
 
                 if (!lockedFacingInitialized) {
                     lockedFacingYaw = targetFacingYaw;
                     lockedFacingInitialized = true;
                 } else {
-                    double facingError = ((targetFacingYaw - lockedFacingYaw + 540.0) % 360.0) - 180.0;
-                    double facingResponseFactor = Math.max(yawFollowFactor,
-                            edgeAimActive ? 0.45 : 0.0);
-                    double yawResponse = 1.0 - Math.exp(-facingDt * 16.0 * facingResponseFactor);
+                    double facingError = shortestAngleDeltaDegrees(targetFacingYaw, lockedFacingYaw);
+                    double yawResponse = 1.0 - Math.exp(-facingDt * 16.0);
                     lockedFacingYaw += facingError * yawResponse;
                 }
             }
 
-            // Locked vertical tilt switches on at exactly 2 blocks.
-            // Below that distance it uses the normal camera-relative angle directly.
+            // Use the interpolated body eye position rather than cameraPos. The latter
+            // contains vanilla walking bob, which otherwise fed vertical jitter into pitch.
+            double playerEyeY = body.y + player.getEyeHeight(player.getPose());
             double closeFactor = horizontalDistance <= 2.0 ? 1.0 : 0.0;
-            double targetPitch = Math.atan2(cameraPos.y - lockedY, Math.max(0.25, horizontalDistance))
+            double targetPitch = Math.atan2(playerEyeY - lockedY, Math.max(0.25, horizontalDistance))
                     * closeFactor * 1.20;
             targetPitch = Math.max(Math.toRadians(-28.0),
                     Math.min(Math.toRadians(28.0), targetPitch));
@@ -571,11 +719,19 @@ public final class WorldPanel {
                     + Math.sin(Math.PI * eased) * 0.10;
             cz = panelTransitionFromZ + (cz - panelTransitionFromZ) * eased;
 
-            double yawDelta = ((panelYaw - panelTransitionFromYaw + 540.0) % 360.0) - 180.0;
-            panelYaw = panelTransitionFromYaw + yawDelta * eased;
+            if (!panelTransitionTargetYawInitialized) {
+                panelTransitionTargetYaw = PanelRotationMath.unwrapNear(
+                        panelTransitionFromYaw, panelYaw);
+                panelTransitionTargetYawInitialized = true;
+            }
+            panelYaw = panelTransitionFromYaw
+                    + (panelTransitionTargetYaw - panelTransitionFromYaw) * eased;
             panelPitch = panelTransitionFromPitch + (panelPitch - panelTransitionFromPitch) * eased;
 
-            if (progress >= 1.0) panelTransformTransitionActive = false;
+            if (progress >= 1.0) {
+                panelTransformTransitionActive = false;
+                panelTransitionTargetYawInitialized = false;
+            }
         }
 
         lastRenderedPanelX = cx;
@@ -658,14 +814,17 @@ public final class WorldPanel {
         // Cancel that exact transform for this panel only; the rest of the world keeps bobbing.
         Matrix4f matrix = buildStablePanelMatrix(mc, player, matrices.peek().getPositionMatrix());
 
+        // The soft ambient halo is placed behind the panel and only shows outside its silhouette.
+        drawAmbientGlow(context, matrix, cx, centerY, cz, wx, wz, nx, nz);
+
         // Render the 15 Blockbench elements as thin, world-space planes. Their small X offsets
         // are preserved as subtle layer separation, but no thickness or side faces are invented.
         VertexConsumer material = context.consumers().getBuffer(RenderLayers.entityCutoutNoCull(MATERIAL_TEXTURE_ID));
         for (ModelPart part : MODEL_PARTS) {
+            if (searchMode && "playlist_info".equals(part.name())) continue;
             drawModelPart(material, matrix, cx, centerY, cz, wx, wz, nx, nz, part);
         }
-        // Reuse the library-icon plane for each visible library item. Every icon remains flat;
-        // the only depth is the subtle layer offset from its original Blockbench X coordinate.
+        // Reuse the library-icon geometry for each visible item.
         int firstLibraryIcon = Math.max(0, (int) Math.floor(sideScrollVisual));
         double iconFraction = sideScrollVisual - firstLibraryIcon;
         int visibleLibraryIcons = Math.min(8, Math.max(0, libraryEntries.size() - firstLibraryIcon));
@@ -679,8 +838,13 @@ public final class WorldPanel {
             drawModelPart(material, matrix, cx, centerY, cz, wx, wz, nx, nz, iconPart);
         }
 
+        // A continuous dark backplate sits behind every live UI plane. It hides tiny
+        // gaps between independently raised surfaces and any leftover Blockbench
+        // material colors, while the actual UI remains split into its existing layers.
+        drawPanelBackplate(material, matrix, cx, centerY, cz, wx, wz, nx, nz);
+
         // A transparent live-information layer is mapped to the model's front surface, not screen coordinates.
-        drawOverlay(context, matrix, cx, centerY, cz, wx, wz, nx, nz);
+        drawOverlay(context, matrix, cx, centerY, cz, wx, wz, nx, nz, cameraPos);
         matrices.pop();
 
         handleMouse(mc, cameraPos, cx, centerY, cz, wx, wz, nx, nz, libraryEntries, selected, items);
@@ -863,9 +1027,8 @@ public final class WorldPanel {
                 : mc.mouse.getY() * sh / (double) mc.getWindow().getHeight();
         Vec3d ray = mouseRay(mc, mx, my, sw, sh);
         if (ray == null) return;
-        Vec3d faceCenter = modelPoint(MODEL_OVERLAY_X, MODEL_CENTER_Y, 0, cx, cy, cz, wx, wz, nx, nz);
-        double[] uv = intersectUv(cameraPos, ray, faceCenter, wx, wz, nx, nz, MODEL_WIDTH, MODEL_HEIGHT);
-        if (uv == null) return;
+        double[] uv = intersectOverlaySurfaces(cameraPos, ray, cx, cy, cz, wx, wz, nx, nz);
+        if (uv == null || uv[0] < 0.0 || uv[0] > 1.0 || uv[1] < 0.0 || uv[1] > 1.0) return;
         int tx = (int) (uv[0] * UI_W);
         int ty = (int) (uv[1] * UI_H);
         // 1 = library sidebar, 2 = track table, 3 = other panel areas.
@@ -953,15 +1116,10 @@ public final class WorldPanel {
         // away and making it pop back in when the same list finishes loading.
         String playingUri = !optimisticUri.isEmpty() ? optimisticUri : stablePlayingTrackUri;
         if (items != null) {
-            boolean playingTrackVisible = false;
-            if (!playingUri.isEmpty()) {
-                for (SpotifyClient.Item item : items) {
-                    if (playingUri.equals(item.uri())) {
-                        playingTrackVisible = true;
-                        break;
-                    }
-                }
-            }
+            // Library lists are immutable snapshots. The lookup is repeated only when
+            // either the list instance or the playing URI changes, not on every frame.
+            boolean playingTrackVisible =
+                    TRACK_URI_LOOKUP.contains(items, playingUri, SpotifyClient.Item::uri);
             // Start with a faint visible accent on the exact frame the now-playing
             // snapshot changes, then finish the fade quickly. This keeps the row and
             // the cover/title update visually in sync instead of making the highlight lag.
@@ -990,22 +1148,49 @@ public final class WorldPanel {
     }
 
     private static SpotifyClient.LibraryEntry selectedLibraryEntry(List<SpotifyClient.LibraryEntry> entries) {
+        if (entries != indexedLibraryRef) {
+            Map<String, SpotifyClient.LibraryEntry> rebuilt = new HashMap<>(Math.max(16, entries.size()));
+            for (SpotifyClient.LibraryEntry entry : entries) {
+                rebuilt.putIfAbsent(entry.key(), entry);
+            }
+            indexedLibraryByKey = Map.copyOf(rebuilt);
+            indexedLibraryRef = entries;
+        }
         if (entries.isEmpty()) {
             selectedLibraryKey = "";
             return null;
         }
-        for (SpotifyClient.LibraryEntry entry : entries) {
-            if (entry.key().equals(selectedLibraryKey)) return entry;
-        }
-        selectedLibraryKey = entries.get(0).key();
-        return entries.get(0);
+        SpotifyClient.LibraryEntry selected = indexedLibraryByKey.get(selectedLibraryKey);
+        if (selected != null) return selected;
+        selected = entries.get(0);
+        selectedLibraryKey = selected.key();
+        return selected;
     }
 
     private static void ensureOverlayTexture(MinecraftClient mc) {
-        if (overlayTexture != null) return;
-        overlayTexture = new HighQualityOverlayTexture(TEX_W, TEX_H);
-        mc.getTextureManager().registerTexture(OVERLAY_TEXTURE_ID, overlayTexture);
-        overlayInitialized = false;
+        if (overlayTexture == null) {
+            overlayTexture = new HighQualityOverlayTexture(TEX_W, TEX_H);
+            mc.getTextureManager().registerTexture(OVERLAY_TEXTURE_ID, overlayTexture);
+            overlayInitialized = false;
+        }
+
+        if (depthShadowTexture == null) {
+            depthShadowTexture = new HighQualityOverlayTexture(TEX_W, TEX_H);
+            mc.getTextureManager().registerTexture(DEPTH_SHADOW_TEXTURE_ID, depthShadowTexture);
+        }
+        if (!depthShadowInitialized && depthShadowTexture.getGlTexture() != null) {
+            upload(depthShadowTexture, buildDepthShadowImage());
+            depthShadowInitialized = true;
+        }
+
+        if (ambientGlowTexture == null) {
+            ambientGlowTexture = new HighQualityOverlayTexture(TEX_W, TEX_H);
+            mc.getTextureManager().registerTexture(AMBIENT_GLOW_TEXTURE_ID, ambientGlowTexture);
+        }
+        if (!ambientGlowInitialized && ambientGlowTexture.getGlTexture() != null) {
+            upload(ambientGlowTexture, buildAmbientGlowImage());
+            ambientGlowInitialized = true;
+        }
     }
 
     private static void upload(NativeImageBackedTexture texture, BufferedImage image) {
@@ -1065,6 +1250,7 @@ public final class WorldPanel {
             overlayInitialized = true;
             rememberOverlayState(snapshot, libraryEntries, selectedKey, items, isSearchMode,
                     trackUri, trackTitle, trackArtists, trackCover, trackDuration, now);
+            rememberFullOverlayLyricsState(snapshot, now);
             paintedVolume = (int) Math.round(Math.max(0.0, Math.min(100.0, displayedVolume)));
             paintedProgressSecond = Math.max(0L, Math.round(displayedProgressMs) / 1000L);
             paintedSideScroll = sideScrollVisual;
@@ -1363,28 +1549,28 @@ public final class WorldPanel {
         paintedTrackDuration = trackDuration;
         paintedStatus = snapshot.status();
         paintedPlaying = snapshot.playing();
+        // Per-frame snapshots must not advance lyrics paint state or animation clocks.
+        // Those values are committed only after the lyrics pixels are actually uploaded.
+        overlayInitialized = true;
+    }
+
+    private static void rememberFullOverlayLyricsState(SpotifyClient.Snapshot snapshot, long now) {
         SpotifyClient.Lyrics currentLyrics = SpotifyPanelMod.spotify.lyrics();
         ensureLyricsLayout(currentLyrics);
-        int activeLyricsLine = currentSyncedLyricIndex(currentLyrics, snapshot.currentProgress());
-        int activeLyricsVisualLine = firstWrappedIndexForSource(activeLyricsLine);
-        if (!Double.isFinite(lyricsVisualPosition) || currentLyrics != lyricsAnimationRef) {
-            lyricsVisualPosition = activeLyricsVisualLine;
-            lyricsAnimationRef = currentLyrics;
-            lyricsAnimationSourceIndex = activeLyricsLine;
-            lyricsTransitionFromSourceIndex = activeLyricsLine;
-            lyricsTransitionToSourceIndex = activeLyricsLine;
-            lyricsTransitionFromPosition = activeLyricsVisualLine;
-            lyricsTransitionToPosition = activeLyricsVisualLine;
-        }
+        int activeLine = currentSyncedLyricIndex(currentLyrics, snapshot.currentProgress());
+        int activeVisualLine = firstWrappedIndexForSource(activeLine);
+        lyricsVisualPosition = activeVisualLine;
+        lyricsAnimationRef = currentLyrics;
+        lyricsAnimationSourceIndex = activeLine;
+        lyricsTransitionFromSourceIndex = activeLine;
+        lyricsTransitionToSourceIndex = activeLine;
+        lyricsTransitionFromPosition = activeVisualLine;
+        lyricsTransitionToPosition = activeVisualLine;
         paintedLyricsRef = currentLyrics;
-        paintedLyricsLineIndex = activeLyricsLine;
-        paintedLyricsVisualPosition = lyricsVisualPosition;
-        lastLyricsAnimationNs = System.nanoTime();
-        lastLyricsRegionPaintNs = lastLyricsAnimationNs;
-        // Dynamic painted values are advanced only by the region that actually
-        // uploads them. Do not overwrite these here: throttled scroll/progress
-        // regions must remain dirty until their next partial refresh.
-        overlayInitialized = true;
+        paintedLyricsLineIndex = activeLine;
+        paintedLyricsVisualPosition = activeVisualLine;
+        lastLyricsAnimationNs = now;
+        lastLyricsRegionPaintNs = now;
     }
 
     private static void repaintRegion(NativeImageBackedTexture texture, UiRect logicalRect,
@@ -1462,9 +1648,10 @@ public final class WorldPanel {
 
     private static UiRect searchRowsRect() {
         int x0 = px(-9.4), x1 = px(5.2), y0 = py(SEARCH_RESULTS_TOP), y1 = py(2.4);
-        // Search headings and column labels stay fixed; include the footer hint below the rows.
-        int rowsTop = y0 + 54;
-        return new UiRect(x0, rowsTop, x1 - x0, y1 - rowsTop);
+        // Keep the dirty rectangle identical to paintSearchResults()' row clip.
+        // This prevents the 2px margin from being cleared but never repainted.
+        int rowsTop = y0 + 59 - 3;
+        return new UiRect(x0 + 4, rowsTop, x1 - x0 - 8, y1 - rowsTop);
     }
 
     private static UiRect playlistHeaderRect() {
@@ -1506,6 +1693,104 @@ public final class WorldPanel {
         return new UiRect(x0, y0, x1 - x0, y1 - y0);
     }
 
+    private static UiRect bottomPlayerRect() {
+        int x0 = px(-10.8), x1 = px(10.8), y0 = py(2.3), y1 = py(0.2);
+        return new UiRect(x0, y0, x1 - x0, y1 - y0);
+    }
+
+    private static UiRect playlistHeaderBoundsRect() {
+        int x0 = px(-9.4), x1 = px(5.2), y0 = py(12.5), y1 = py(9.2);
+        return new UiRect(x0, y0, x1 - x0, y1 - y0);
+    }
+
+    private static UiRect playlistHeaderCoverRect() {
+        int x0 = px(-9.2), y0 = py(12.5), y1 = py(9.2);
+        int size = Math.min(104, y1 - y0 - 18);
+        int coverX = x0 + 12;
+        int coverY = y0 + (y1 - y0 - size) / 2;
+        return new UiRect(coverX - 2, coverY - 2, size + 4, size + 4);
+    }
+
+    private static List<UiRect> subtractRect(UiRect source, UiRect cutout) {
+        int left = Math.max(source.x(), cutout.x());
+        int top = Math.max(source.y(), cutout.y());
+        int right = Math.min(source.right(), cutout.right());
+        int bottom = Math.min(source.bottom(), cutout.bottom());
+        if (left >= right || top >= bottom) return List.of(source);
+
+        List<UiRect> pieces = new ArrayList<>(4);
+        if (top > source.y()) {
+            pieces.add(new UiRect(source.x(), source.y(), source.width(), top - source.y()));
+        }
+        if (bottom < source.bottom()) {
+            pieces.add(new UiRect(source.x(), bottom, source.width(), source.bottom() - bottom));
+        }
+        if (left > source.x()) {
+            pieces.add(new UiRect(source.x(), top, left - source.x(), bottom - top));
+        }
+        if (right < source.right()) {
+            pieces.add(new UiRect(right, top, source.right() - right, bottom - top));
+        }
+        return List.copyOf(pieces);
+    }
+
+    private static void addSurfacePieces(List<OverlaySurface> output, UiRect source,
+                                         List<UiRect> cutouts, double modelX) {
+        List<UiRect> pieces = new ArrayList<>();
+        pieces.add(source);
+        for (UiRect cutout : cutouts) {
+            List<UiRect> next = new ArrayList<>();
+            for (UiRect piece : pieces) next.addAll(subtractRect(piece, cutout));
+            pieces = next;
+        }
+        for (UiRect piece : pieces) {
+            if (piece.width() > 0 && piece.height() > 0) output.add(new OverlaySurface(piece, modelX));
+        }
+    }
+
+    private static List<OverlaySurface> createOverlaySurfaces() {
+        List<OverlaySurface> surfaces = new ArrayList<>();
+        surfaces.add(new OverlaySurface(trackTableRect(), CONTENT_LAYER_X));
+        addSurfacePieces(surfaces, playlistHeaderBoundsRect(),
+                List.of(playlistHeaderCoverRect()), PLAYLIST_HEADER_LAYER_X);
+        surfaces.add(new OverlaySurface(sidebarRect(), SIDEBAR_LAYER_X));
+        addSurfacePieces(surfaces, bottomPlayerRect(),
+                List.of(bottomCoverRect()), BOTTOM_PLAYER_LAYER_X);
+        addSurfacePieces(surfaces, nowPlayingRect(),
+                List.of(nowPlayingCoverRect(), nowPlayingLyricsRect()), NOW_PLAYING_LAYER_X);
+        surfaces.add(new OverlaySurface(searchBarRect(), SEARCH_LAYER_X));
+        surfaces.add(new OverlaySurface(playlistHeaderCoverRect(), PLAYLIST_COVER_LAYER_X));
+        surfaces.add(new OverlaySurface(nowPlayingCoverRect(), NOW_PLAYING_COVER_LAYER_X));
+        surfaces.add(new OverlaySurface(nowPlayingLyricsRect(), LYRICS_LAYER_X));
+        surfaces.add(new OverlaySurface(bottomCoverRect(), BOTTOM_COVER_LAYER_X));
+        return List.copyOf(surfaces);
+    }
+
+    private static List<OverlaySurface> activeOverlaySurfaces() {
+        if (!searchMode()) return OVERLAY_SURFACES;
+
+        List<OverlaySurface> surfaces = new ArrayList<>(OVERLAY_SURFACES.size());
+        UiRect expandedContent = contentRect();
+        UiRect trackTable = trackTableRect();
+        for (OverlaySurface surface : OVERLAY_SURFACES) {
+            // Search results take over the playlist header, including its cover.
+            // Remove those old planes instead of leaving them underneath the list.
+            if (surface.modelX() == PLAYLIST_HEADER_LAYER_X
+                    || surface.modelX() == PLAYLIST_COVER_LAYER_X) {
+                continue;
+            }
+
+            // Expand the existing track-table surface upward into the former header.
+            // Its depth remains CONTENT_LAYER_X, so search does not move toward the player.
+            if (surface.modelX() == CONTENT_LAYER_X && surface.region().equals(trackTable)) {
+                surfaces.add(new OverlaySurface(expandedContent, CONTENT_LAYER_X));
+            } else {
+                surfaces.add(surface);
+            }
+        }
+        return List.copyOf(surfaces);
+    }
+
     private static UiRect nowPlayingStatusRect() {
         int x0 = nowPlayingCardX0(), x1 = nowPlayingCardX1();
         int baseline = nowPlayingStatusBaseline();
@@ -1514,7 +1799,7 @@ public final class WorldPanel {
 
     private static UiRect nowPlayingLyricsRect() {
         int x0 = nowPlayingCardX0() + 6, x1 = nowPlayingCardX1() - 6;
-        int top = nowPlayingStatusRect().bottom() + 4;
+        int top = nowPlayingStatusRect().bottom();
         int bottom = py(2.4) - 4;
         return new UiRect(x0, top, x1 - x0, Math.max(1, bottom - top));
     }
@@ -1629,7 +1914,7 @@ public final class WorldPanel {
         String shown = searchText.isEmpty() ? "Поиск треков" : searchText;
         int textX = x0 + 47;
         int baseline = y0 + (y1 - y0) / 2 + 8;
-        g.setFont(new Font(Font.SANS_SERIF, searchText.isEmpty() ? Font.PLAIN : Font.BOLD, 22));
+        g.setFont(uiFont(searchText.isEmpty() ? Font.PLAIN : Font.BOLD, 22));
         Color textColor = searchText.isEmpty() ? new Color(162, 180, 168) : new Color(248, 252, 249);
         String fitted = fit(g, shown, x1 - textX - 42);
         drawReadableText(g, fitted, textX, baseline, textColor);
@@ -1641,19 +1926,33 @@ public final class WorldPanel {
         }
 
         int clearX = x1 - 27;
-        g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 23));
+        g.setFont(uiFont(Font.BOLD, 23));
         g.setColor(searchText.isEmpty() ? new Color(90, 110, 96) : new Color(230, 240, 233));
         drawUiText(g, "×", clearX, baseline, g.getColor());
     }
 
+    private static void paintSearchResultsSurface(Graphics2D g, int x, int y, int width, int height) {
+        fillVerticalSurfaceGradient(g, x, y, width, height,
+                new Color(15, 23, 18, 252), new Color(5, 9, 7, 252));
+
+        Color previousColor = g.getColor();
+        java.awt.Stroke previousStroke = g.getStroke();
+        g.setStroke(new BasicStroke(1.0f));
+        g.setColor(new Color(137, 171, 148, 112));
+        g.drawRoundRect(x + 1, y + 1, width - 3, height - 3, 10, 10);
+        g.setColor(new Color(30, 215, 96, 105));
+        g.fillRect(x + 10, y + 5, Math.max(0, width - 20), 1);
+        g.setColor(previousColor);
+        g.setStroke(previousStroke);
+    }
+
     private static void paintSearchResults(Graphics2D g, SpotifyClient.Snapshot snapshot) {
         int x0 = px(-9.4), x1 = px(5.2), y0 = py(SEARCH_RESULTS_TOP), y1 = py(2.4);
-        g.setColor(new Color(7, 12, 9, 250));
-        g.fillRect(x0, y0, x1 - x0, y1 - y0);
-        g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 16));
+        paintSearchResultsSurface(g, x0, y0, x1 - x0, y1 - y0);
+        g.setFont(uiFont(Font.BOLD, 16));
         g.setColor(new Color(30, 225, 100));
         drawUiText(g, "РЕЗУЛЬТАТЫ ПОИСКА", x0 + 13, y0 + 22, g.getColor());
-        g.setFont(new Font(Font.SANS_SERIF, Font.PLAIN, 14));
+        g.setFont(uiFont(Font.PLAIN, 14));
         g.setColor(new Color(184, 201, 189));
         String queryLabel = fit(g, searchText, Math.max(40, x1 - x0 - 230));
         drawUiText(g, queryLabel, x0 + 210, y0 + 22, g.getColor());
@@ -1661,31 +1960,31 @@ public final class WorldPanel {
         g.drawLine(x0 + 10, y0 + 31, x1 - 10, y0 + 31);
 
         if (searchDebounceAtMs > 0) {
-            g.setFont(new Font(Font.SANS_SERIF, Font.PLAIN, 19));
+            g.setFont(uiFont(Font.PLAIN, 19));
             g.setColor(new Color(215, 225, 218));
             drawUiText(g, "Подготовка поиска…", x0 + 20, y0 + 78, g.getColor());
             return;
         }
         if (searchLoading) {
-            g.setFont(new Font(Font.SANS_SERIF, Font.PLAIN, 19));
+            g.setFont(uiFont(Font.PLAIN, 19));
             g.setColor(new Color(215, 225, 218));
             drawUiText(g, "Ищу треки в Spotify…", x0 + 20, y0 + 78, g.getColor());
             return;
         }
         if (!searchError.isEmpty()) {
-            g.setFont(new Font(Font.SANS_SERIF, Font.PLAIN, 15));
+            g.setFont(uiFont(Font.PLAIN, 15));
             g.setColor(new Color(255, 178, 130));
             drawUiText(g, fit(g, searchError, x1 - x0 - 36), x0 + 18, y0 + 75, g.getColor());
             return;
         }
         if (searchResults.isEmpty()) {
-            g.setFont(new Font(Font.SANS_SERIF, Font.PLAIN, 17));
+            g.setFont(uiFont(Font.PLAIN, 17));
             g.setColor(new Color(202, 215, 206));
             drawUiText(g, "Ничего не найдено. Попробуй другое название.", x0 + 18, y0 + 78, g.getColor());
             return;
         }
 
-        g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 13));
+        g.setFont(uiFont(Font.BOLD, 13));
         g.setColor(new Color(213, 224, 216));
         drawUiText(g, "#", x0 + 15, y0 + 49, g.getColor());
         drawUiText(g, "НАЗВАНИЕ", x0 + 43, y0 + 49, g.getColor());
@@ -1712,10 +2011,10 @@ public final class WorldPanel {
             int y = startY + (int) Math.round((i - fraction) * rowH);
             boolean playing = !playingUri.isEmpty() && playingUri.equals(item.uri());
             if (playing) {
-                g.setColor(new Color(30, 215, 96, 42));
+                g.setColor(new Color(30, 215, 96, 28));
                 g.fillRect(x0 + 7, y, x1 - x0 - 14, rowH - 1);
-                g.setColor(new Color(30, 215, 96, 210));
-                g.fillRect(x0 + 7, y, 4, rowH - 1);
+                g.setColor(new Color(30, 215, 96, 185));
+                g.fillRect(x0 + 7, y, 3, rowH - 1);
             }
 
             int baseline = y + 25;
@@ -1724,22 +2023,22 @@ public final class WorldPanel {
             int durationLeft = searchDurationLeft, durationRight = searchDurationRight;
             // Keep a real gutter between artist names and the time column.
             int artistRight = durationLeft - 14;
-            g.setFont(new Font(Font.MONOSPACED, Font.BOLD, 17));
+            g.setFont(uiFont(Font.BOLD, 17));
             g.setColor(playing ? new Color(30, 235, 105) : new Color(220, 232, 223));
             String number = Integer.toString(itemIndex + 1);
             drawUiText(g, number, x0 + 14, baseline, g.getColor());
 
-            g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 18));
+            g.setFont(uiFont(Font.BOLD, 18));
             g.setColor(playing ? new Color(220, 255, 232) : Color.WHITE);
             String title = fit(g, safe(item.title(), "Без названия"), titleRight - titleLeft);
             drawReadableText(g, title, titleLeft, baseline, g.getColor());
 
-            g.setFont(new Font(Font.SANS_SERIF, Font.PLAIN, 16));
+            g.setFont(uiFont(Font.PLAIN, 16));
             g.setColor(new Color(223, 234, 226));
             String artists = fit(g, safe(item.artists(), ""), artistRight - artistLeft);
             drawReadableText(g, artists, artistLeft, baseline, g.getColor());
 
-            g.setFont(new Font(Font.MONOSPACED, Font.BOLD, 16));
+            g.setFont(uiFont(Font.BOLD, 16));
             g.setColor(new Color(235, 241, 236));
             String duration = formatTime(item.durationMs());
             drawUiText(g, duration, durationLeft + Math.max(0,
@@ -1747,7 +2046,7 @@ public final class WorldPanel {
         }
         g.setClip(oldClip);
         if (searchResults.size() > SEARCH_VISIBLE_ROWS) {
-            g.setFont(new Font(Font.SANS_SERIF, Font.PLAIN, 12));
+            g.setFont(uiFont(Font.PLAIN, 12));
             g.setColor(new Color(160, 181, 167));
             drawUiText(g, "Колёсико — прокрутка результатов", x1 - 220, y1 - 7, g.getColor());
         }
@@ -1755,9 +2054,9 @@ public final class WorldPanel {
 
     private static void paintSidebar(Graphics2D g, List<SpotifyClient.LibraryEntry> libraryEntries, SpotifyClient.LibraryEntry selected) {
         int left = px(-10.8), right = px(-9.6), top = py(12.7), bottom = py(2.4);
-        g.setColor(new Color(5, 9, 7, 250));
-        g.fillRect(left, top, right - left, bottom - top);
-        paintPixelFrame(g, left, top, right - left, bottom - top, new Color(30, 215, 96, 175), 2, 7);
+        fillVerticalSurfaceGradient(g, left, top, right - left, bottom - top,
+                new Color(14, 22, 16, 250), new Color(5, 9, 7, 250));
+        paintPixelFrame(g, left, top, right - left, bottom - top, new Color(210, 230, 216, 42), 1, 7);
         g.setColor(new Color(255, 255, 255, 18));
         g.fillRect(left + 5, top + 5, 3, 3);
         g.fillRect(right - 8, bottom - 8, 3, 3);
@@ -1767,8 +2066,13 @@ public final class WorldPanel {
         g.setColor(new Color(30, 215, 96));
         g.fillRect(libX, libY, Math.max(18, right - left - 16), 28);
         g.setColor(new Color(5, 18, 10));
-        g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 19));
-        drawUiText(g, "≡", libX + 8, libY + 21, g.getColor());
+        g.setStroke(new BasicStroke(1.8f, BasicStroke.CAP_SQUARE, BasicStroke.JOIN_MITER));
+        int libraryMarkLeft = libX + 5;
+        int libraryMarkRight = libX + Math.max(18, right - left - 16) - 5;
+        for (int line = 0; line < 3; line++) {
+            g.drawLine(libraryMarkLeft, libY + 7 + line * 7,
+                    libraryMarkRight - (line == 2 ? 3 : 0), libY + 7 + line * 7);
+        }
 
         int first = Math.max(0, (int) Math.floor(sideScrollVisual));
         double fraction = sideScrollVisual - first;
@@ -1788,32 +2092,97 @@ public final class WorldPanel {
                 g.setStroke(new BasicStroke(2.5f));
                 paintPixelFrame(g, x - 2, y - 2, iconSize + 3, iconSize + 3, new Color(30, 215, 96), 2, 5);
             }
-            // Tiny type glyph distinguishes playlists, albums, artists and saved collections.
-            g.setColor(new Color(5, 12, 8, 220));
-            g.fillRect(x + iconSize - 13, y + iconSize - 13, 13, 13);
-            g.setColor(new Color(235, 245, 238));
-            g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 14));
-            drawUiText(g, p.iconMark(), x + iconSize - 11, y + iconSize - 3, g.getColor());
+            // Draw the type mark as vector geometry; the bundled UI font does not
+            // contain every Unicode symbol previously used here.
+            int markSize = 13;
+            int markX = x + iconSize - markSize;
+            int markY = y + iconSize - markSize;
+            g.setColor(new Color(5, 12, 8, 226));
+            g.fillRect(markX, markY, markSize, markSize);
+            drawLibraryKindIcon(g, p.kind(), markX, markY, markSize,
+                    new Color(235, 245, 238));
         }
         g.setClip(oldClip);
         if (sideScrollVisual > 0.01) {
-            g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 12));
-            g.setColor(new Color(180, 204, 188));
-            drawUiText(g, "▲", left + 15, y0 - 8, g.getColor());
+            drawScrollArrow(g, left + 15, y0 - 9, true, new Color(180, 204, 188));
         }
         if (sideScrollVisual + 7.0 < libraryEntries.size()) {
-            g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 12));
-            g.setColor(new Color(180, 204, 188));
-            drawUiText(g, "▼", left + 15, y0 + 7 * 46 + 9, g.getColor());
+            drawScrollArrow(g, left + 15, y0 + 7 * 46 + 4, false,
+                    new Color(180, 204, 188));
         }
+    }
+
+    private static void drawScrollArrow(Graphics2D g, int centerX, int centerY,
+                                        boolean upward, Color color) {
+        Color previousColor = g.getColor();
+        g.setColor(color);
+        int halfWidth = 4;
+        int tipY = centerY + (upward ? -3 : 3);
+        int baseY = centerY + (upward ? 3 : -3);
+        g.fillPolygon(new int[]{centerX, centerX - halfWidth, centerX + halfWidth},
+                new int[]{tipY, baseY, baseY}, 3);
+        g.setColor(previousColor);
+    }
+
+    private static void drawLibraryKindIcon(Graphics2D g, String kind, int x, int y,
+                                            int size, Color color) {
+        if (g == null || size < 5) return;
+        Color previousColor = g.getColor();
+        java.awt.Stroke previousStroke = g.getStroke();
+        g.setColor(color == null ? Color.WHITE : color);
+        g.setStroke(new BasicStroke(Math.max(1.0f, size / 10.0f),
+                BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+
+        int left = x + 3;
+        int right = x + size - 3;
+        int centerX = x + size / 2;
+        int centerY = y + size / 2;
+        switch (kind == null ? "" : kind) {
+            case "playlist" -> {
+                g.drawLine(left, y + size / 3, right, y + size / 3);
+                g.drawLine(left, centerY, right, centerY);
+                g.drawLine(left, y + size - size / 3, right - 2, y + size - size / 3);
+            }
+            case "album" -> {
+                g.drawRoundRect(x + 3, y + 3, size - 6, size - 6, 3, 3);
+                g.drawOval(centerX - 2, centerY - 2, 4, 4);
+            }
+            case "artist" -> {
+                g.drawOval(centerX - 2, y + 2, 4, 4);
+                g.drawArc(x + 3, y + 7, size - 6, size - 6, 0, 180);
+            }
+            case "saved_tracks" -> {
+                java.awt.geom.Path2D heart = new java.awt.geom.Path2D.Float();
+                heart.moveTo(centerX, y + size - 3);
+                heart.curveTo(x + 1, y + size / 2, x + 1, y + 2, centerX, y + 5);
+                heart.curveTo(x + size - 1, y + 2, x + size - 1, y + size / 2,
+                        centerX, y + size - 3);
+                g.draw(heart);
+            }
+            case "show", "saved_episodes" -> {
+                g.fillOval(centerX - 2, centerY - 2, 4, 4);
+                g.drawArc(x + 2, y + 2, size - 4, size - 4, 220, 100);
+                g.drawArc(x + 5, y + 5, size - 10, size - 10, 220, 100);
+            }
+            case "audiobook" -> {
+                java.awt.geom.Path2D book = new java.awt.geom.Path2D.Float();
+                book.moveTo(centerX, y + size - 3);
+                book.curveTo(x + 3, y + size - 5, x + 2, y + 5, centerX, y + 6);
+                book.curveTo(x + size - 2, y + 5, x + size - 3, y + size - 5,
+                        centerX, y + size - 3);
+                g.draw(book);
+                g.drawLine(centerX, y + 6, centerX, y + size - 3);
+            }
+            default -> g.drawOval(centerX - 2, centerY - 2, 4, 4);
+        }
+
+        g.setColor(previousColor);
+        g.setStroke(previousStroke);
     }
 
     private static void paintPlaylistHeader(Graphics2D g, SpotifyClient.LibraryEntry selected, List<SpotifyClient.Item> items) {
         int x0 = px(-9.2), x1 = px(5.0), y0 = py(12.5), y1 = py(9.2);
-        int accentRgb = selected == null ? 0xFF52635B
-                : SpotifyPanelMod.spotify.coverAccentColor(selected.coverUrl());
-        Color[] headerColors = headerGradient(accentRgb);
-        fillSteppedGradient(g, x0, y0, x1 - x0, y1 - y0, headerColors[0], headerColors[1], 18);
+        fillPlaylistContentGradient(g, x0, y0, x1 - x0, y1 - y0, selected);
         paintPixelFrame(g, x0, y0, x1 - x0, y1 - y0, new Color(255, 255, 255, 42), 2, 9);
         g.setColor(new Color(30, 215, 96, 180));
         g.fillRect(x0 + 13, y0 + 12, 14, 4);
@@ -1828,20 +2197,20 @@ public final class WorldPanel {
         int coverY = y0 + (y1 - y0 - coverSize) / 2;
         int[] cover = selected == null ? null : SpotifyPanelMod.spotify.pixels(selected.coverUrl(), 128);
         drawCover(g, cover, 128, coverX, coverY, coverSize);
-        g.setColor(new Color(30, 215, 96, 220));
-        g.setStroke(new BasicStroke(2.5f));
+        g.setColor(new Color(235, 246, 238, 76));
+        g.setStroke(new BasicStroke(1.0f));
         g.drawRect(coverX, coverY, coverSize, coverSize);
 
         int textX = coverX + coverSize + 16;
         int textWidth = Math.max(80, x1 - textX - 16);
-        g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 17));
+        g.setFont(uiFont(Font.BOLD, 17));
         g.setColor(new Color(250, 252, 250));
         drawReadableText(g, selected == null ? "МЕДИАТЕКА" : selected.kindLabel(), textX, y0 + 27, new Color(255, 255, 255));
         String title = selected == null ? "Твоя медиатека" : safe(selected.name(), "Элемент Spotify");
-        g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 44));
+        g.setFont(uiFontBold(44));
         g.setColor(Color.WHITE);
         drawReadableText(g, fit(g, title, textWidth), textX, y0 + 76, Color.WHITE);
-        g.setFont(new Font(Font.SANS_SERIF, Font.PLAIN, 16));
+        g.setFont(uiFont(Font.PLAIN, 16));
         g.setColor(new Color(245, 248, 245, 245));
         String countLabel = selected == null ? "" : switch (selected.kind()) {
             case "artist" -> "релизов";
@@ -1855,6 +2224,44 @@ public final class WorldPanel {
         String meta = selected == null ? "Подключи Spotify, чтобы увидеть медиатеку"
                 : safe(selected.owner(), "Spotify") + "  •  " + (items == null ? selected.total() : items.size()) + " " + countLabel;
         drawReadableText(g, fit(g, meta, textWidth), textX + 2, y1 - 17, new Color(250, 252, 250));
+    }
+
+    /**
+     * Paints one continuous artwork-tinted gradient across the playlist header
+     * and track table. Both rectangles use the same absolute Y coordinates for
+     * the gradient, so their shared edge has exactly the same color.
+     *
+     * The header's original banded gradient is replaced with a soft continuous
+     * fade that carries the cover color into the dark track list.
+     */
+    private static void fillPlaylistContentGradient(Graphics2D g, int x, int y, int w, int h,
+                                                    SpotifyClient.LibraryEntry selected) {
+        if (w <= 0 || h <= 0) return;
+
+        int accentRgb = selected == null ? 0xFF52635B
+                : SpotifyPanelMod.spotify.coverAccentColor(selected.coverUrl());
+        Color[] palette = headerGradient(accentRgb);
+
+        Color darkBase = new Color(7, 11, 8, 250);
+        // Slightly soften the top color instead of letting it look like a bright,
+        // disconnected block above the otherwise dark library surface.
+        Color softTop = blend(palette[0], new Color(14, 20, 17, 250), 0.10);
+        Color upperMid = blend(softTop, palette[1], 0.52);
+        Color seamColor = blend(palette[1], darkBase, 0.08);
+        Color lowerMid = blend(seamColor, darkBase, 0.70);
+
+        float topY = py(12.5);
+        float bottomY = py(2.4);
+        float headerToTable = (py(9.2) - topY) / (bottomY - topY);
+
+        java.awt.Paint previous = g.getPaint();
+        g.setPaint(new java.awt.LinearGradientPaint(
+                new java.awt.geom.Point2D.Float(0.0f, topY),
+                new java.awt.geom.Point2D.Float(0.0f, bottomY),
+                new float[]{0.0f, 0.17f, headerToTable, 0.62f, 1.0f},
+                new Color[]{softTop, upperMid, seamColor, lowerMid, darkBase}));
+        g.fillRect(x, y, w, h);
+        g.setPaint(previous);
     }
 
     /** Build Spotify-like top/bottom shades from the selected artwork's dominant hue. */
@@ -1887,9 +2294,8 @@ public final class WorldPanel {
     private static void paintTrackTable(Graphics2D g, SpotifyClient.Snapshot snapshot,
                                         List<SpotifyClient.Item> items, SpotifyClient.LibraryEntry selected) {
         int x0 = px(-9.4), x1 = px(5.2), y0 = py(9.2), y1 = py(2.4);
-        g.setColor(new Color(8, 12, 9, 250));
-        g.fillRect(x0, y0, x1 - x0, y1 - y0);
-        g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 13));
+        fillPlaylistContentGradient(g, x0, y0, x1 - x0, y1 - y0, selected);
+        g.setFont(uiFont(Font.BOLD, 13));
         g.setColor(new Color(248, 250, 248));
         drawUiText(g, "#", x0 + 14, y0 + 22, g.getColor());
         drawUiText(g, "НАЗВАНИЕ", x0 + 42, y0 + 22, g.getColor());
@@ -1903,21 +2309,21 @@ public final class WorldPanel {
         g.drawLine(x0 + 10, y0 + 30, x1 - 10, y0 + 30);
 
         if (selected == null) {
-            g.setFont(new Font(Font.SANS_SERIF, Font.PLAIN, 15));
+            g.setFont(uiFont(Font.PLAIN, 15));
             g.setColor(new Color(205, 215, 208));
             drawUiText(g, "Выбери элемент своей медиатеки слева", x0 + 18, y0 + 70, g.getColor());
             return;
         }
         if (items == null) {
             String error = SpotifyPanelMod.spotify.itemError(selected);
-            g.setFont(new Font(Font.SANS_SERIF, Font.PLAIN, 15));
+            g.setFont(uiFont(Font.PLAIN, 15));
             g.setColor(new Color(205, 215, 208));
             String message = error.isEmpty() ? "Загружаю содержимое из Spotify…" : error;
             drawUiText(g, fit(g, message, x1 - x0 - 36), x0 + 18, y0 + 70, g.getColor());
             return;
         }
         if (items.isEmpty()) {
-            g.setFont(new Font(Font.SANS_SERIF, Font.PLAIN, 15));
+            g.setFont(uiFont(Font.PLAIN, 15));
             g.setColor(new Color(205, 215, 208));
             String error = SpotifyPanelMod.spotify.itemError(selected);
             String message = error.isEmpty()
@@ -1940,13 +2346,11 @@ public final class WorldPanel {
             double highlight = Math.max(0.0, Math.min(1.0,
                     playingHighlightAlpha.getOrDefault(item.uri(), 0.0)));
             if (highlight > 0.002) {
-                // Exact URI matching plus a short fade makes the active row feel stable.
-                g.setColor(new Color(30, 215, 96, (int) Math.round(36 * highlight)));
+                // Spotify-style selection: a quiet tinted row with one clear accent.
+                g.setColor(new Color(30, 215, 96, (int) Math.round(30 * highlight)));
                 g.fillRect(x0 + 7, y - 17, x1 - x0 - 14, rowH - 1);
-                g.setColor(new Color(30, 215, 96, (int) Math.round(205 * highlight)));
-                g.fillRect(x0 + 7, y - 17, 4, rowH - 1);
-                g.setColor(new Color(30, 215, 96, (int) Math.round(90 * highlight)));
-                g.drawRect(x0 + 12, y - 16, x1 - x0 - 24, rowH - 3);
+                g.setColor(new Color(30, 215, 96, (int) Math.round(220 * highlight)));
+                g.fillRect(x0 + 7, y - 17, 3, rowH - 1);
             }
             Color numberBase = new Color(163, 179, 168);
             Color numberActive = new Color(30, 235, 105);
@@ -1962,24 +2366,24 @@ public final class WorldPanel {
             // Reserve a separate time column and a visible gutter so artist text cannot touch it.
             int artistRight = durationLeft - 14;
 
-            g.setFont(new Font(Font.MONOSPACED, Font.BOLD, 17));
+            g.setFont(uiFont(Font.BOLD, 17));
             g.setColor(blend(numberBase, numberActive, highlight));
             String number = Integer.toString(itemIndex + 1);
             drawReadableText(g, number, numberCenter - g.getFontMetrics().stringWidth(number) / 2,
                     textBaseline, blend(new Color(235, 240, 236), numberActive, highlight));
 
-            g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 18));
+            g.setFont(uiFont(Font.BOLD, 18));
             g.setColor(blend(titleBase, titleActive, highlight));
             String title = fit(g, safe(item.title(), "Без названия"), titleRight - titleLeft);
             drawReadableText(g, title, titleLeft, textBaseline,
                     blend(Color.WHITE, titleActive, highlight));
 
-            g.setFont(new Font(Font.SANS_SERIF, Font.PLAIN, 16));
+            g.setFont(uiFont(Font.PLAIN, 16));
             g.setColor(new Color(235, 240, 236));
             String artists = fit(g, safe(item.artists(), ""), artistRight - artistLeft);
             drawReadableText(g, artists, artistLeft, textBaseline, new Color(242, 246, 243));
 
-            g.setFont(new Font(Font.MONOSPACED, Font.BOLD, 16));
+            g.setFont(uiFont(Font.BOLD, 16));
             g.setColor(new Color(245, 247, 245));
             String duration = formatTime(item.durationMs());
             drawReadableText(g, duration, durationLeft + (durationRight - durationLeft - g.getFontMetrics().stringWidth(duration)) / 2,
@@ -2000,29 +2404,29 @@ public final class WorldPanel {
     private static void paintNowPlaying(Graphics2D g, SpotifyClient.Snapshot s) {
         int x0 = nowPlayingCardX0(), x1 = nowPlayingCardX1();
         int y0 = py(12.7), y1 = py(2.4);
-        g.setColor(new Color(7, 11, 8, 248));
-        g.fillRect(x0, y0, x1 - x0, y1 - y0);
+        fillVerticalSurfaceGradient(g, x0, y0, x1 - x0, y1 - y0,
+                new Color(16, 24, 18, 248), new Color(6, 9, 7, 248));
         paintPixelFrame(g, x0, y0, x1 - x0, y1 - y0, new Color(255, 255, 255, 25), 1, 8);
-        g.setColor(new Color(30, 215, 96, 175));
-        g.fillRect(x0 + 8, y0 + 8, 18, 3);
+        g.setColor(new Color(30, 215, 96, 120));
+        g.fillRect(x0 + 8, y0 + 8, 14, 2);
 
         int coverX = nowPlayingCoverX(), coverY = nowPlayingCoverY(), coverSize = nowPlayingCoverSize();
         int[] cover = s.track() == null ? null : SpotifyPanelMod.spotify.pixels(s.track().coverUrl(), 128);
         drawCover(g, cover, 128, coverX, coverY, coverSize);
-        g.setColor(new Color(30, 215, 96, 210));
-        g.setStroke(new BasicStroke(2.2f));
+        g.setColor(new Color(230, 245, 235, 62));
+        g.setStroke(new BasicStroke(1.0f));
         g.drawRect(coverX - 1, coverY - 1, coverSize + 2, coverSize + 2);
 
         int textLeft = x0 + 9;
         int textWidth = x1 - x0 - 18;
-        g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 13));
+        g.setFont(uiFont(Font.BOLD, 13));
         drawReadableText(g, "СЕЙЧАС ИГРАЕТ", textLeft, nowPlayingLabelBaseline(), new Color(30, 245, 110));
-        g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 20));
+        g.setFont(uiFont(Font.BOLD, 20));
         g.setColor(Color.WHITE);
         String title = s.track() == null ? titleForInactive(s) : s.track().title();
         drawReadableText(g, fit(g, safe(title, "Ничего не играет"), textWidth),
                 textLeft, nowPlayingTitleBaseline(), Color.WHITE);
-        g.setFont(new Font(Font.SANS_SERIF, Font.PLAIN, 14));
+        g.setFont(uiFont(Font.PLAIN, 14));
         String artist = s.track() == null ? statusDetail(s) : s.track().artists();
         drawReadableText(g, fit(g, safe(artist, ""), textWidth),
                 textLeft, nowPlayingArtistBaseline(), new Color(220, 228, 222));
@@ -2039,11 +2443,11 @@ public final class WorldPanel {
                                                       SpotifyClient.Lyrics lyrics) {
         ensureLyricsLayout(lyrics);
         UiRect rect = nowPlayingLyricsRect();
-        g.setColor(new Color(5, 10, 12, 246));
-        g.fillRect(rect.x(), rect.y(), rect.width(), rect.height());
-        // One continuous Spotify-green frame around the lyrics card.
-        g.setColor(new Color(30, 215, 96));
-        g.setStroke(new BasicStroke(2.2f));
+        fillVerticalSurfaceGradient(g, rect.x(), rect.y(), rect.width(), rect.height(),
+                new Color(9, 16, 16, 246), new Color(4, 8, 10, 246));
+        // Keep the lyrics card distinct without boxing it in bright Spotify green.
+        g.setColor(new Color(120, 151, 132, 112));
+        g.setStroke(new BasicStroke(1.0f));
         g.drawRect(rect.x() + 1, rect.y() + 1, rect.width() - 3, rect.height() - 3);
 
         int paddingX = 10;
@@ -2164,7 +2568,11 @@ public final class WorldPanel {
         if (lyrics == lyricsLayoutRef) return;
         lyricsLayoutRef = lyrics;
         List<WrappedLyricLine> synced = new ArrayList<>();
-        if (lyrics != null && lyrics.status() == SpotifyClient.LyricsStatus.FOUND) {
+        int sourceLineCount = lyrics != null && lyrics.status() == SpotifyClient.LyricsStatus.FOUND
+                ? lyrics.syncedLines().size() : 0;
+        int[] firstWrapped = new int[sourceLineCount];
+        Arrays.fill(firstWrapped, -1);
+        if (sourceLineCount > 0) {
             Graphics2D measureGraphics = OVERLAY_IMAGE.createGraphics();
             // Synced lines must fit even when every wrapped fragment of the active
             // source lyric is shown in the larger bold font. Plain lyrics use the
@@ -2172,17 +2580,17 @@ public final class WorldPanel {
             measureGraphics.setFont(LYRICS_ACTIVE_FONT);
             FontMetrics syncedMetrics = measureGraphics.getFontMetrics();
             int textWidth = Math.max(24, nowPlayingLyricsRect().width() - 34);
-            if (!lyrics.syncedLines().isEmpty()) {
-                for (int sourceIndex = 0; sourceIndex < lyrics.syncedLines().size(); sourceIndex++) {
-                    SpotifyClient.LyricLine source = lyrics.syncedLines().get(sourceIndex);
-                    for (String fragment : wrapLyricsText(source.text(), syncedMetrics, textWidth)) {
-                        synced.add(new WrappedLyricLine(sourceIndex, fragment));
-                    }
+            for (int sourceIndex = 0; sourceIndex < sourceLineCount; sourceIndex++) {
+                SpotifyClient.LyricLine source = lyrics.syncedLines().get(sourceIndex);
+                firstWrapped[sourceIndex] = synced.size();
+                for (String fragment : wrapLyricsText(source.text(), syncedMetrics, textWidth)) {
+                    synced.add(new WrappedLyricLine(sourceIndex, fragment));
                 }
             }
             measureGraphics.dispose();
         }
         wrappedSyncedLyrics = List.copyOf(synced);
+        firstWrappedIndexBySource = firstWrapped;
         if (lyrics != lyricsAnimationRef) {
             long progress = progressVisualInitialized ? Math.round(displayedProgressMs) : 0L;
             int sourceIndex = currentSyncedLyricIndex(lyrics, progress);
@@ -2204,7 +2612,7 @@ public final class WorldPanel {
             return result;
         }
         String normalized = text.replace("\r", "");
-        String[] paragraphs = normalized.split("\\n", -1);
+        String[] paragraphs = LYRICS_LINE_BREAK_PATTERN.split(normalized, -1);
         for (String paragraph : paragraphs) {
             String trimmed = paragraph.trim();
             if (trimmed.isEmpty()) {
@@ -2212,7 +2620,7 @@ public final class WorldPanel {
                 continue;
             }
             StringBuilder current = new StringBuilder();
-            for (String word : trimmed.split("\\s+")) {
+            for (String word : LYRICS_WORD_SEPARATOR_PATTERN.split(trimmed)) {
                 if (word.isEmpty()) continue;
                 String candidate = current.isEmpty() ? word : current + " " + word;
                 if (metrics.stringWidth(candidate) <= maxWidth) {
@@ -2250,28 +2658,17 @@ public final class WorldPanel {
     }
 
     private static int firstWrappedIndexForSource(int sourceIndex) {
-        if (sourceIndex < 0 || wrappedSyncedLyrics.isEmpty()) return 0;
-        for (int i = 0; i < wrappedSyncedLyrics.size(); i++) {
-            if (wrappedSyncedLyrics.get(i).sourceIndex() == sourceIndex) return i;
-        }
-        return Math.max(0, wrappedSyncedLyrics.size() - 1);
+        return LyricsTimelineIndex.firstWrappedLine(firstWrappedIndexBySource,
+                sourceIndex, wrappedSyncedLyrics.size());
     }
 
     private static int currentSyncedLyricIndex(SpotifyClient.Lyrics lyrics, long progressMs) {
-        if (lyrics == null || lyrics.syncedLines().isEmpty()) return -1;
-        List<SpotifyClient.LyricLine> lines = lyrics.syncedLines();
-        int active = -1;
-        for (int i = 0; i < lines.size(); i++) {
-            if (lines.get(i).timeMs() <= progressMs) active = i;
-            else break;
-        }
-        return active;
+        return lyrics == null ? -1 : LyricsTimelineIndex.activeLine(lyrics.syncedLines(), progressMs);
     }
 
     private static void paintNowPlayingCoverPartial(Graphics2D g, SpotifyClient.Snapshot s) {
         UiRect rect = nowPlayingCoverRect();
-        g.setColor(new Color(7, 11, 8, 248));
-        g.fillRect(rect.x(), rect.y(), rect.width(), rect.height());
+        fillNowPlayingGradientSegment(g, rect);
         int coverX = nowPlayingCoverX(), coverY = nowPlayingCoverY(), coverSize = nowPlayingCoverSize();
         int[] cover = s.track() == null ? null : SpotifyPanelMod.spotify.pixels(s.track().coverUrl(), 128);
         drawCover(g, cover, 128, coverX, coverY, coverSize);
@@ -2282,8 +2679,7 @@ public final class WorldPanel {
 
     private static void paintBottomCoverPartial(Graphics2D g, SpotifyClient.Snapshot s) {
         UiRect rect = bottomCoverRect();
-        g.setColor(new Color(4, 7, 5, 250));
-        g.fillRect(rect.x(), rect.y(), rect.width(), rect.height());
+        fillBottomPlayerGradientSegment(g, rect);
         int leftCover = px(-10.4), leftY = py(2.3) + 12;
         int[] cover = s.track() == null ? null : SpotifyPanelMod.spotify.pixels(s.track().coverUrl(), 48);
         drawCover(g, cover, 48, leftCover, leftY, 50);
@@ -2291,8 +2687,8 @@ public final class WorldPanel {
 
     private static void paintBottomPlayer(Graphics2D g, SpotifyClient.Snapshot s) {
         int x0 = px(-10.8), x1 = px(10.8), y0 = py(2.3), y1 = py(0.2);
-        g.setColor(new Color(4, 7, 5, 250));
-        g.fillRect(x0, y0, x1 - x0, y1 - y0);
+        fillVerticalSurfaceGradient(g, x0, y0, x1 - x0, y1 - y0,
+                new Color(13, 20, 15, 250), new Color(4, 7, 5, 250));
         paintPixelFrame(g, x0, y0, x1 - x0, y1 - y0, new Color(30, 215, 96, 125), 1, 10);
         g.setColor(new Color(30, 215, 96, 170));
         g.fillRect(x0 + 10, y0 + 1, x1 - x0 - 20, 2);
@@ -2301,13 +2697,13 @@ public final class WorldPanel {
         int[] cover = s.track() == null ? null : SpotifyPanelMod.spotify.pixels(s.track().coverUrl(), 48);
         drawCover(g, cover, 48, leftCover, leftY, 50);
         int center = (px(-3.0) + px(3.0)) / 2;
-        g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 17));
+        g.setFont(uiFont(Font.BOLD, 17));
         g.setColor(Color.WHITE);
         String bottomTitle = s.track() == null ? "Spotify" : s.track().title();
         int trackTextX = leftCover + 58;
         int trackTextMax = Math.max(120, Math.min(190, center - 60 - trackTextX));
         drawReadableText(g, fit(g, bottomTitle, trackTextMax), trackTextX, leftY + 22, Color.WHITE);
-        g.setFont(new Font(Font.SANS_SERIF, Font.PLAIN, 15));
+        g.setFont(uiFont(Font.PLAIN, 15));
         g.setColor(new Color(242, 245, 242));
         String bottomArtist = s.track() == null ? "Подключи аккаунт" : s.track().artists();
         drawReadableText(g, fit(g, bottomArtist, trackTextMax), trackTextX, leftY + 43, new Color(238, 242, 239));
@@ -2339,7 +2735,7 @@ public final class WorldPanel {
         g.fillRect(barX, barY, barRight - barX, 4);
         g.setColor(new Color(30, 215, 96));
         g.fillRect(barX, barY, (int) ((barRight - barX) * fraction), 4);
-        g.setFont(new Font(Font.MONOSPACED, Font.BOLD, 14));
+        g.setFont(uiFont(Font.BOLD, 14));
         g.setColor(new Color(238, 242, 239));
         drawUiText(g, formatTime(progress), barX, barY - 5, g.getColor());
         String total = formatTime(duration);
@@ -2363,26 +2759,24 @@ public final class WorldPanel {
 
     private static void paintBottomMetadataPartial(Graphics2D g, SpotifyClient.Snapshot s) {
         UiRect rect = bottomMetadataRect();
-        g.setColor(new Color(4, 7, 5, 250));
-        g.fillRect(rect.x(), rect.y(), rect.width(), rect.height());
+        fillBottomPlayerGradientSegment(g, rect);
         int y0 = py(2.3), leftCover = px(-10.4), leftY = y0 + 12;
         int[] cover = s.track() == null ? null : SpotifyPanelMod.spotify.pixels(s.track().coverUrl(), 48);
         drawCover(g, cover, 48, leftCover, leftY, 50);
         int center = (px(-3.0) + px(3.0)) / 2;
         int trackTextX = leftCover + 58;
         int trackTextMax = Math.max(120, Math.min(190, center - 60 - trackTextX));
-        g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 17));
+        g.setFont(uiFont(Font.BOLD, 17));
         drawReadableText(g, fit(g, s.track() == null ? "Spotify" : s.track().title(), trackTextMax),
                 trackTextX, leftY + 22, Color.WHITE);
-        g.setFont(new Font(Font.SANS_SERIF, Font.PLAIN, 15));
+        g.setFont(uiFont(Font.PLAIN, 15));
         drawReadableText(g, fit(g, s.track() == null ? "Подключи аккаунт" : s.track().artists(), trackTextMax),
                 trackTextX, leftY + 43, new Color(238, 242, 239));
     }
 
     private static void paintBottomPlayButtonPartial(Graphics2D g, SpotifyClient.Snapshot s) {
         UiRect rect = bottomPlayButtonRect();
-        g.setColor(new Color(4, 7, 5, 250));
-        g.fillRect(rect.x(), rect.y(), rect.width(), rect.height());
+        fillBottomPlayerGradientSegment(g, rect);
         int center = (px(-3.0) + px(3.0)) / 2;
         int controlCenterY = py(2.3) + 26;
         g.setColor(new Color(30, 215, 96));
@@ -2399,8 +2793,7 @@ public final class WorldPanel {
 
     private static void paintBottomProgressPartial(Graphics2D g, SpotifyClient.Snapshot s) {
         UiRect rect = bottomProgressRect();
-        g.setColor(new Color(4, 7, 5, 250));
-        g.fillRect(rect.x(), rect.y(), rect.width(), rect.height());
+        fillBottomPlayerGradientSegment(g, rect);
         long duration = s.track() == null ? 0 : Math.max(0, s.track().durationMs());
         long visualProgress = progressVisualInitialized ? Math.round(displayedProgressMs) : s.currentProgress();
         long progress = duration == 0 ? 0 : Math.max(0, Math.min(duration, visualProgress));
@@ -2410,7 +2803,7 @@ public final class WorldPanel {
         g.fillRect(barX, barY, barRight - barX, 4);
         g.setColor(new Color(30, 215, 96));
         g.fillRect(barX, barY, (int) ((barRight - barX) * fraction), 4);
-        g.setFont(new Font(Font.MONOSPACED, Font.BOLD, 14));
+        g.setFont(uiFont(Font.BOLD, 14));
         g.setColor(new Color(238, 242, 239));
         drawUiText(g, formatTime(progress), barX, barY - 5, g.getColor());
         String total = formatTime(duration);
@@ -2419,8 +2812,7 @@ public final class WorldPanel {
 
     private static void paintBottomVolumePartial(Graphics2D g, int volume) {
         UiRect rect = bottomVolumeRect();
-        g.setColor(new Color(4, 7, 5, 250));
-        g.fillRect(rect.x(), rect.y(), rect.width(), rect.height());
+        fillBottomPlayerGradientSegment(g, rect);
         int volumeBarX = volumeSliderX0(), volumeBarRight = volumeSliderX1();
         int volumeCenterY = volumeSliderY();
         drawVolumeIcon(g, volumeGroupLeft(), volumeCenterY - 16, volume);
@@ -2434,18 +2826,32 @@ public final class WorldPanel {
 
     private static void paintNowPlayingStatus(Graphics2D g, SpotifyClient.Snapshot s) {
         UiRect rect = nowPlayingStatusRect();
-        g.setColor(new Color(7, 11, 8, 248));
-        g.fillRect(rect.x(), rect.y(), rect.width(), rect.height());
+        fillNowPlayingGradientSegment(g, rect);
         paintNowPlayingStatusContent(g, s);
     }
 
     private static void paintNowPlayingStatusContent(Graphics2D g, SpotifyClient.Snapshot s) {
-        g.setFont(new Font(Font.SANS_SERIF, Font.PLAIN, 12));
+        g.setFont(uiFont(Font.PLAIN, 12));
         drawReadableText(g, s.playing() ? "● ВОСПРОИЗВЕДЕНИЕ" : "Ⅱ ПАУЗА",
                 nowPlayingCardX0() + 9, nowPlayingStatusBaseline(), new Color(220, 230, 223));
     }
 
     // -------------------------------------------------------------------- model geometry
+
+    private static void drawPanelBackplate(VertexConsumer vc, Matrix4f matrix,
+                                           double cx, double cy, double cz,
+                                           double wx, double wz, double nx, double nz) {
+        // This is a single flat quad, positioned in front of the decorative model
+        // elements but behind all dynamic UI planes (whose local X is <= -0.50).
+        double layerX = -0.42;
+        double left = -10.96, right = 10.96;
+        double bottom = 0.08, top = 13.96;
+        Vec3d p0 = modelPoint(layerX, bottom, left, cx, cy, cz, wx, wz, nx, nz);
+        Vec3d p1 = modelPoint(layerX, bottom, right, cx, cy, cz, wx, wz, nx, nz);
+        Vec3d p2 = modelPoint(layerX, top, right, cx, cy, cz, wx, wz, nx, nz);
+        Vec3d p3 = modelPoint(layerX, top, left, cx, cy, cz, wx, wz, nx, nz);
+        drawMaterialQuad(vc, matrix, p0, p1, p2, p3, 0xFF090E0A, nx, 0.0, nz);
+    }
 
     private static void drawModelPart(VertexConsumer vc, Matrix4f matrix,
                                       double cx, double cy, double cz, double wx, double wz, double nx, double nz,
@@ -2493,20 +2899,184 @@ public final class WorldPanel {
                 .texture(u, v)
                 .overlay(OverlayTexture.DEFAULT_UV)
                 .light(FULL_BRIGHT)
-                // Constant normal prevents diffuse shading from changing with player yaw.
                 .normal(0.0f, 1.0f, 0.0f);
     }
 
+    private static void drawAmbientGlow(WorldRenderContext context, Matrix4f matrix,
+                                         double cx, double cy, double cz,
+                                         double wx, double wz, double nx, double nz) {
+        if (ambientGlowTexture == null || ambientGlowTexture.getGlTexture() == null) return;
+
+        VertexConsumer vc = context.consumers().getBuffer(RenderLayers.entityTranslucent(AMBIENT_GLOW_TEXTURE_ID));
+        Vec3d p0 = modelPoint(AMBIENT_GLOW_LOCAL_X, -0.75, -12.2, cx, cy, cz, wx, wz, nx, nz);
+        Vec3d p1 = modelPoint(AMBIENT_GLOW_LOCAL_X, -0.75, 12.2, cx, cy, cz, wx, wz, nx, nz);
+        Vec3d p2 = modelPoint(AMBIENT_GLOW_LOCAL_X, 14.75, 12.2, cx, cy, cz, wx, wz, nx, nz);
+        Vec3d p3 = modelPoint(AMBIENT_GLOW_LOCAL_X, 14.75, -12.2, cx, cy, cz, wx, wz, nx, nz);
+        overlayVertex(vc, matrix, p0, 0, 1);
+        overlayVertex(vc, matrix, p1, 1, 1);
+        overlayVertex(vc, matrix, p2, 1, 0);
+        overlayVertex(vc, matrix, p3, 0, 0);
+    }
+
+    private static BufferedImage buildAmbientGlowImage() {
+        BufferedImage image = new BufferedImage(TEX_W, TEX_H, BufferedImage.TYPE_INT_ARGB);
+        Graphics2D g = image.createGraphics();
+        g.setRenderingHint(RenderingHints.KEY_RENDERING, RenderingHints.VALUE_RENDER_QUALITY);
+        float radius = (float) (Math.hypot(TEX_W, TEX_H) * 0.56);
+        g.setPaint(new java.awt.RadialGradientPaint(
+                new java.awt.geom.Point2D.Float(TEX_W * 0.5f, TEX_H * 0.5f),
+                radius,
+                new float[]{0.0f, 0.52f, 0.78f, 1.0f},
+                new Color[]{
+                        new Color(40, 190, 100, 24),
+                        new Color(34, 160, 88, 17),
+                        new Color(24, 120, 70, 5),
+                        new Color(24, 120, 70, 0)
+                },
+                java.awt.MultipleGradientPaint.CycleMethod.NO_CYCLE
+        ));
+        g.fillRect(0, 0, TEX_W, TEX_H);
+        g.dispose();
+        return image;
+    }
+
+    private static BufferedImage buildDepthShadowImage() {
+        BufferedImage image = new BufferedImage(TEX_W, TEX_H, BufferedImage.TYPE_INT_ARGB);
+        Graphics2D g = image.createGraphics();
+        g.scale(RENDER_SCALE, RENDER_SCALE);
+        g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+        g.setRenderingHint(RenderingHints.KEY_ALPHA_INTERPOLATION, RenderingHints.VALUE_ALPHA_INTERPOLATION_QUALITY);
+
+        for (OverlaySurface surface : SHADOW_SURFACES) {
+            UiRect r = surface.region();
+            int spread = surface.modelX() == SEARCH_LAYER_X ? 7 : 10;
+            paintSoftDepthShadow(g, r, spread, 42);
+        }
+
+        g.dispose();
+        return image;
+    }
+
+    private static void paintSoftDepthShadow(Graphics2D g, UiRect r, int spread, int maxAlpha) {
+        // Several low-alpha rings form a soft, static contact shadow. It is generated
+        // once, not blurred or repainted every frame.
+        for (int ring = spread; ring >= 1; ring--) {
+            double inward = (spread - ring + 1) / (double) spread;
+            int alpha = Math.max(1, (int) Math.round(maxAlpha * Math.pow(inward, 1.65) * 0.58));
+            g.setColor(new Color(0, 0, 0, alpha));
+            int offsetX = 1 + ring / 6;
+            int offsetY = 2 + ring / 4;
+            int x = r.x() + offsetX - ring;
+            int y = r.y() + offsetY - ring;
+            int width = r.width() + ring * 2;
+            int height = r.height() + ring * 2;
+            g.fillRoundRect(x, y, width, height, 14 + ring, 14 + ring);
+        }
+    }
+
     private static void drawOverlay(WorldRenderContext context, Matrix4f matrix,
-                                    double cx, double cy, double cz, double wx, double wz, double nx, double nz) {
+                                    double cx, double cy, double cz, double wx, double wz,
+                                    double nx, double nz, Vec3d cameraPos) {
         if (overlayTexture == null) return;
+
+        drawDepthShadows(context, matrix, cx, cy, cz, wx, wz, nx, nz);
+        ViewLighting lighting = calculateViewLighting(cameraPos, cx, cy, cz, wx, wz, nx, nz);
+
         VertexConsumer vc = context.consumers().getBuffer(RenderLayers.entityCutoutNoCull(OVERLAY_TEXTURE_ID));
-        Vec3d p0 = modelPoint(MODEL_OVERLAY_X, 0, -11, cx, cy, cz, wx, wz, nx, nz);
-        Vec3d p1 = modelPoint(MODEL_OVERLAY_X, 0, 11, cx, cy, cz, wx, wz, nx, nz);
-        Vec3d p2 = modelPoint(MODEL_OVERLAY_X, 14.0, 11, cx, cy, cz, wx, wz, nx, nz);
-        Vec3d p3 = modelPoint(MODEL_OVERLAY_X, 14.0, -11, cx, cy, cz, wx, wz, nx, nz);
-        // The overlay is offset forward from the model surfaces and emitted once,
-        // avoiding coplanar alpha blending and the resulting sparkle/flicker.
+        for (OverlaySurface surface : activeOverlaySurfaces()) {
+            drawOverlayRegion(vc, matrix, cx, cy, cz, wx, wz, nx, nz, surface, lighting);
+        }
+    }
+
+    /**
+     * Draws a non-overlapping rectangular crop of the live UI texture on one flat
+     * surface. Album art and lyrics are excluded from the parent card and drawn on
+     * their own slightly raised planes, so no duplicate images can shimmer together.
+     */
+    private static void drawOverlayRegion(VertexConsumer vc, Matrix4f matrix,
+                                          double cx, double cy, double cz,
+                                          double wx, double wz, double nx, double nz,
+                                          OverlaySurface surface, ViewLighting lighting) {
+        UiRect region = surface.region();
+        int x0 = Math.max(0, Math.min(UI_W, region.x()));
+        int y0 = Math.max(0, Math.min(UI_H, region.y()));
+        int x1 = Math.max(x0, Math.min(UI_W, region.right()));
+        int y1 = Math.max(y0, Math.min(UI_H, region.bottom()));
+        if (x1 <= x0 || y1 <= y0) return;
+
+        double zLeft = -11.0 + (x0 / (double) UI_W) * 22.0;
+        double zRight = -11.0 + (x1 / (double) UI_W) * 22.0;
+        double yTop = 14.0 - (y0 / (double) UI_H) * 14.0;
+        double yBottom = 14.0 - (y1 / (double) UI_H) * 14.0;
+
+        Vec3d p0 = modelPoint(surface.modelX(), yBottom, zLeft, cx, cy, cz, wx, wz, nx, nz);
+        Vec3d p1 = modelPoint(surface.modelX(), yBottom, zRight, cx, cy, cz, wx, wz, nx, nz);
+        Vec3d p2 = modelPoint(surface.modelX(), yTop, zRight, cx, cy, cz, wx, wz, nx, nz);
+        Vec3d p3 = modelPoint(surface.modelX(), yTop, zLeft, cx, cy, cz, wx, wz, nx, nz);
+
+        float u0 = x0 / (float) UI_W;
+        float u1 = x1 / (float) UI_W;
+        float v0 = y0 / (float) UI_H;
+        float v1 = y1 / (float) UI_H;
+        overlayVertex(vc, matrix, p0, u0, v1, overlayTint(lighting, yBottom, zLeft));
+        overlayVertex(vc, matrix, p1, u1, v1, overlayTint(lighting, yBottom, zRight));
+        overlayVertex(vc, matrix, p2, u1, v0, overlayTint(lighting, yTop, zRight));
+        overlayVertex(vc, matrix, p3, u0, v0, overlayTint(lighting, yTop, zLeft));
+    }
+
+    private static ViewLighting calculateViewLighting(Vec3d cameraPos,
+                                                       double cx, double cy, double cz,
+                                                       double wx, double wz, double nx, double nz) {
+        Vec3d panelCenter = new Vec3d(cx, cy, cz);
+        Vec3d toCamera = cameraPos.subtract(panelCenter).normalize();
+        Vec3d normal = new Vec3d(nx, panelNormalY, nz).normalize();
+        Vec3d right = new Vec3d(wx, 0.0, wz).normalize();
+        Vec3d up = new Vec3d(panelUpX, panelUpY, panelUpZ).normalize();
+        return new ViewLighting(
+                Math.max(0.0, Math.min(1.0, toCamera.dotProduct(normal))),
+                Math.max(-1.0, Math.min(1.0, toCamera.dotProduct(right))),
+                Math.max(-1.0, Math.min(1.0, toCamera.dotProduct(up)))
+        );
+    }
+
+    /**
+     * Low-amplitude view-dependent sheen. The broad highlight drifts with the
+     * camera's position around the plane; no per-frame texture upload or bloom pass.
+     */
+    private static int overlayTint(ViewLighting lighting, double modelY, double modelZ) {
+        double u = Math.max(0.0, Math.min(1.0, (modelZ + 11.0) / 22.0));
+        double v = Math.max(0.0, Math.min(1.0, modelY / 14.0));
+        double highlightU = 0.5 + lighting.side() * 0.18;
+        double highlightV = 0.5 - lighting.vertical() * 0.14;
+        double broadSpot = Math.max(0.0, 1.0 - Math.abs(u - highlightU) / 0.76)
+                * Math.max(0.0, 1.0 - Math.abs(v - highlightV) / 0.82);
+        double grazing = Math.pow(Math.max(0.0, 1.0 - lighting.facing()), 1.7);
+        double specular = (0.003 + grazing * 0.060) * broadSpot;
+        double topLight = 0.018 * v;
+        double sideLight = 0.008 * Math.max(0.0, (u - 0.5) * lighting.side() * 2.0);
+        double brightness = Math.max(0.93, Math.min(1.045,
+                0.976 + topLight + sideLight + specular));
+
+        int red = (int) Math.round(255.0 * Math.max(0.0, Math.min(1.0, brightness - 0.004)));
+        int green = (int) Math.round(255.0 * Math.max(0.0, Math.min(1.0, brightness + 0.002)));
+        int blue = (int) Math.round(255.0 * Math.max(0.0, Math.min(1.0, brightness - 0.008)));
+        return (red << 16) | (green << 8) | blue;
+    }
+
+    /**
+     * A separate translucent plane under the raised surfaces produces soft shadows
+     * around their silhouettes. Depth testing hides the shadow under the front cards.
+     */
+    private static void drawDepthShadows(WorldRenderContext context, Matrix4f matrix,
+                                         double cx, double cy, double cz,
+                                         double wx, double wz, double nx, double nz) {
+        if (depthShadowTexture == null || depthShadowTexture.getGlTexture() == null) return;
+
+        VertexConsumer vc = context.consumers().getBuffer(RenderLayers.entityTranslucent(DEPTH_SHADOW_TEXTURE_ID));
+        Vec3d p0 = modelPoint(DEPTH_SHADOW_LOCAL_X, 0, -11, cx, cy, cz, wx, wz, nx, nz);
+        Vec3d p1 = modelPoint(DEPTH_SHADOW_LOCAL_X, 0, 11, cx, cy, cz, wx, wz, nx, nz);
+        Vec3d p2 = modelPoint(DEPTH_SHADOW_LOCAL_X, 14.0, 11, cx, cy, cz, wx, wz, nx, nz);
+        Vec3d p3 = modelPoint(DEPTH_SHADOW_LOCAL_X, 14.0, -11, cx, cy, cz, wx, wz, nx, nz);
         overlayVertex(vc, matrix, p0, 0, 1);
         overlayVertex(vc, matrix, p1, 1, 1);
         overlayVertex(vc, matrix, p2, 1, 0);
@@ -2515,12 +3085,16 @@ public final class WorldPanel {
 
     private static void overlayVertex(VertexConsumer vc, Matrix4f matrix, Vec3d p,
                                       float u, float v) {
+        overlayVertex(vc, matrix, p, u, v, 0xFFFFFF);
+    }
+
+    private static void overlayVertex(VertexConsumer vc, Matrix4f matrix, Vec3d p,
+                                      float u, float v, int rgb) {
         vc.vertex(matrix, (float) p.x, (float) p.y, (float) p.z)
-                .color(255, 255, 255, 255)
+                .color((rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255, 255)
                 .texture(u, v)
                 .overlay(OverlayTexture.DEFAULT_UV)
                 .light(FULL_BRIGHT)
-                // Constant normal prevents diffuse shading from changing with player yaw.
                 .normal(0.0f, 1.0f, 0.0f);
     }
 
@@ -2532,6 +3106,7 @@ public final class WorldPanel {
                                     List<SpotifyClient.Item> items) {
         boolean chatOpen = mc.currentScreen instanceof ChatScreen;
         boolean crosshairInput = interactionMode && mc.currentScreen == null;
+        if (!crosshairInput) resetCrosshairAim();
         boolean inputAvailable = chatOpen || crosshairInput;
         long windowHandle = mc.getWindow().getHandle();
         boolean down = inputAvailable
@@ -2542,7 +3117,8 @@ public final class WorldPanel {
         // When neither chat input nor panel interaction is active, preserve vanilla mouse control.
         if (!inputAvailable) {
             crosshairOnPanel = false;
-            crosshairAimU = Double.NaN;
+            resetCrosshairAim();
+
             searchFocused = false;
             finishSeekDrag(SpotifyPanelMod.spotify);
             dragMode = DRAG_NONE;
@@ -2561,7 +3137,7 @@ public final class WorldPanel {
         Vec3d ray = mouseRay(mc, mx, my, sw, sh);
         if (ray == null) {
             crosshairOnPanel = false;
-            if (crosshairInput) crosshairAimU = Double.NaN;
+
             if (released) {
                 finishSeekDrag(SpotifyPanelMod.spotify);
                 dragMode = DRAG_NONE;
@@ -2572,13 +3148,21 @@ public final class WorldPanel {
             return;
         }
 
-        Vec3d faceCenter = modelPoint(MODEL_OVERLAY_X, MODEL_CENTER_Y, 0, cx, cy, cz, wx, wz, nx, nz);
-        // Unbounded intersection is used while dragging so the pointer can move slightly
-        // outside the bar and still clamp to 0% / 100% without losing the drag.
-        double[] uv = intersectUvUnbounded(cameraPos, ray, faceCenter, wx, wz, nx, nz, MODEL_WIDTH, MODEL_HEIGHT);
+        // During seek/volume drags, keep the ray on the bottom control surface so the
+        // pointer can move outside the slider and still clamp to 0% / 100%. Otherwise
+        // intersect the actual raised UI surface under the ray.
+        double[] uv;
+        if (dragMode != DRAG_NONE) {
+            Vec3d dragPlaneCenter = modelPoint(BOTTOM_PLAYER_LAYER_X, MODEL_CENTER_Y, 0,
+                    cx, cy, cz, wx, wz, nx, nz);
+            uv = intersectUvUnbounded(cameraPos, ray, dragPlaneCenter,
+                    wx, wz, nx, nz, MODEL_WIDTH, MODEL_HEIGHT);
+        } else {
+            uv = intersectOverlaySurfaces(cameraPos, ray, cx, cy, cz, wx, wz, nx, nz);
+        }
         if (uv == null) {
             crosshairOnPanel = false;
-            if (crosshairInput) crosshairAimU = Double.NaN;
+
             if (released) {
                 finishSeekDrag(SpotifyPanelMod.spotify);
                 dragMode = DRAG_NONE;
@@ -2590,7 +3174,13 @@ public final class WorldPanel {
         }
         boolean insidePanel = uv[0] >= 0.0 && uv[0] <= 1.0 && uv[1] >= 0.0 && uv[1] <= 1.0;
         crosshairOnPanel = crosshairInput && insidePanel;
-        crosshairAimU = crosshairInput && insidePanel ? uv[0] : Double.NaN;
+        // While a transport drag is active the ray is intersected with an unbounded
+        // slider plane. That UV is not the panel's visual aim point, so preserve the
+        // last valid crosshair U until the drag ends instead of snapping yaw to center.
+        crosshairAimU = PanelRotationMath.nextCrosshairAimU(
+                crosshairInput, insidePanel, dragMode != DRAG_NONE, crosshairAimU, uv[0]);
+        crosshairAimUpdatedNs = Double.isFinite(crosshairAimU) ? System.nanoTime() : 0L;
+
         if (crosshairInput && !insidePanel && dragMode == DRAG_NONE) {
             wasLeftDown = down;
             return;
@@ -2807,7 +3397,49 @@ public final class WorldPanel {
         Vec3d delta = hit.subtract(planeCenter);
         double localX = delta.x * wx + delta.z * wz;
         double localY = delta.x * panelUpX + delta.y * panelUpY + delta.z * panelUpZ;
-        return new double[]{localX / width + 0.5, 0.5 - localY / height};
+        return new double[]{localX / width + 0.5, 0.5 - localY / height, t};
+    }
+
+    /**
+     * Intersects the ray with each raised UI plane and selects the nearest surface
+     * whose logical rectangle contains the hit. The returned UVs remain in the full
+     * panel coordinate system, so existing UI hitboxes do not need new dimensions.
+     */
+    private static double[] intersectOverlaySurfaces(Vec3d origin, Vec3d direction,
+                                                      double cx, double cy, double cz,
+                                                      double wx, double wz, double nx, double nz) {
+        double[] nearest = null;
+        double nearestDistance = Double.POSITIVE_INFINITY;
+
+        for (OverlaySurface surface : activeOverlaySurfaces()) {
+            UiRect region = surface.region();
+            Vec3d planeCenter = modelPoint(surface.modelX(), MODEL_CENTER_Y, 0,
+                    cx, cy, cz, wx, wz, nx, nz);
+            double[] hit = intersectUvUnbounded(origin, direction, planeCenter,
+                    wx, wz, nx, nz, MODEL_WIDTH, MODEL_HEIGHT);
+            if (hit == null) continue;
+
+            double pixelX = hit[0] * UI_W;
+            double pixelY = hit[1] * UI_H;
+            if (pixelX < region.x() || pixelX > region.right()
+                    || pixelY < region.y() || pixelY > region.bottom()) {
+                continue;
+            }
+
+            if (hit[2] < nearestDistance) {
+                nearestDistance = hit[2];
+                nearest = hit;
+            }
+        }
+
+        if (nearest != null) return nearest;
+
+        // Preserve the full panel's old forgiving hit area for its empty gaps and
+        // underlying material sections. Interactive controls still use raised planes.
+        Vec3d fallbackCenter = modelPoint(MODEL_OVERLAY_X, MODEL_CENTER_Y, 0,
+                cx, cy, cz, wx, wz, nx, nz);
+        return intersectUvUnbounded(origin, direction, fallbackCenter,
+                wx, wz, nx, nz, MODEL_WIDTH, MODEL_HEIGHT);
     }
 
     // -------------------------------------------------------------------- drawing helpers
@@ -2835,7 +3467,7 @@ public final class WorldPanel {
     private static void drawReadableText(Graphics2D g, String text, int x, int y, Color color) {
         if (text == null || text.isEmpty()) return;
         Color old = g.getColor();
-        drawUiText(g, text, x + 1, y + 1, new Color(0, 0, 0, 170));
+        drawUiText(g, text, x + 1, y + 1, new Color(0, 0, 0, 105));
         drawUiText(g, text, x, y, color == null ? old : color);
     }
 
@@ -2853,6 +3485,34 @@ public final class WorldPanel {
         g.fillRect(x + 2, y + h - thickness - 2, Math.max(0, corner - 2), thickness);
         g.fillRect(x + w - corner, y + h - thickness - 2, Math.max(0, corner - 2), thickness);
         g.setColor(old);
+    }
+
+    private static void fillVerticalSurfaceGradient(Graphics2D g, int x, int y, int w, int h,
+                                                    Color top, Color bottom) {
+        fillVerticalGradientSegment(g, x, y, w, h, y, y + h, top, bottom);
+    }
+
+    /** Paints a clipped part of a larger vertical gradient without restarting its color ramp. */
+    private static void fillVerticalGradientSegment(Graphics2D g, int x, int y, int w, int h,
+                                                    int gradientTopY, int gradientBottomY,
+                                                    Color top, Color bottom) {
+        if (w <= 0 || h <= 0 || gradientBottomY <= gradientTopY) return;
+        java.awt.Paint previous = g.getPaint();
+        g.setPaint(new java.awt.GradientPaint(x, gradientTopY, top, x, gradientBottomY, bottom));
+        g.fillRect(x, y, w, h);
+        g.setPaint(previous);
+    }
+
+    private static void fillBottomPlayerGradientSegment(Graphics2D g, UiRect rect) {
+        fillVerticalGradientSegment(g, rect.x(), rect.y(), rect.width(), rect.height(),
+                py(2.3), py(0.2),
+                new Color(13, 20, 15, 250), new Color(4, 7, 5, 250));
+    }
+
+    private static void fillNowPlayingGradientSegment(Graphics2D g, UiRect rect) {
+        fillVerticalGradientSegment(g, rect.x(), rect.y(), rect.width(), rect.height(),
+                py(12.7), py(2.4),
+                new Color(16, 24, 18, 248), new Color(6, 9, 7, 248));
     }
 
     private static void fillSteppedGradient(Graphics2D g, int x, int y, int w, int h, Color top, Color bottom, int bands) {
@@ -2988,7 +3648,8 @@ public final class WorldPanel {
 
     private static String formatTime(long ms) {
         long seconds = Math.max(0, ms) / 1000;
-        return String.format("%d:%02d", seconds / 60, seconds % 60);
+        long remainder = seconds % 60;
+        return (seconds / 60) + (remainder < 10 ? ":0" : ":") + remainder;
     }
 
     private static String titleForInactive(SpotifyClient.Snapshot s) {

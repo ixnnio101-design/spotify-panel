@@ -43,6 +43,16 @@ public final class LyricsManager {
     private static final long LYRICS_MAX_SEARCH_MS = 8_000L;
     private static final long LYRICS_FAST_PASS_TIMEOUT_MS = 3_000L;
     private static final long LYRICS_PROVIDER_TIMEOUT_MS = 6_500L;
+    private static final Pattern LRC_TIMESTAMP_PATTERN = Pattern.compile("\\[(\\d{1,2}):(\\d{2})(?:[.:](\\d{1,3}))?\\]");
+    private static final Pattern TTML_CLOCK_PATTERN = Pattern.compile("^(?:(\\d+):)?(\\d{2}):(\\d{2})(?:\\.(\\d+))?$");
+    private static final Pattern TTML_OFFSET_PATTERN = Pattern.compile("^([0-9]+(?:\\.[0-9]+)?)(ms|s|m|h)$", Pattern.CASE_INSENSITIVE);
+    private static final Pattern LRC_METADATA_TAG_PATTERN = Pattern.compile("(?i)\\[([a-z]+):([^\\]]*)\\]");
+    private static final Pattern WHITESPACE_PATTERN = Pattern.compile("\\s+");
+    private static final Pattern DIACRITIC_PATTERN = Pattern.compile("\\p{M}+");
+    private static final Pattern FEATURE_SUFFIX_PATTERN = Pattern.compile("\\b(?:feat(?:uring)?|ft)\\.?\\s+.*$");
+    private static final Pattern NON_ALPHANUMERIC_PATTERN = Pattern.compile("[^\\p{L}\\p{N}]+");
+    private static final Pattern ARTIST_SEPARATOR_PATTERN = Pattern.compile("[,&;/]+");
+    private static final Pattern LRC_LINE_BREAK_PATTERN = Pattern.compile("\\n");
     private final ExecutorService lyricsExecutor = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "spotifypanel-lyrics-coordinator");
         t.setDaemon(true);
@@ -498,8 +508,8 @@ public final class LyricsManager {
         if (lrc == null || lrc.isBlank()) return new LrcResult(List.of());
         Pattern timestamp = Pattern.compile("\\[(\\d{1,2}):(\\d{2})(?:[.:](\\d{1,3}))?\\]");
         List<LyricLine> timed = new ArrayList<>();
-        for (String raw : lrc.replace("\r", "").split("\n")) {
-            Matcher matcher = timestamp.matcher(raw);
+        for (String raw : LRC_LINE_BREAK_PATTERN.split(lrc.replace("\r", ""))) {
+            Matcher matcher = LRC_TIMESTAMP_PATTERN.matcher(raw);
             List<Long> times = new ArrayList<>();
             int lastEnd = -1;
             while (matcher.find()) {
@@ -552,7 +562,7 @@ public final class LyricsManager {
             List<LyricLine> timed = new ArrayList<>();
             for (int i = 0; i < paragraphs.getLength(); i++) {
                 if (!(paragraphs.item(i) instanceof Element paragraph)) continue;
-                String lineText = paragraph.getTextContent().replaceAll("\\s+", " ").trim();
+                String lineText = WHITESPACE_PATTERN.matcher(paragraph.getTextContent()).replaceAll(" ").trim();
                 if (lineText.isEmpty()) continue;
 
                 long startMs = parseTtmlTimestamp(paragraph.getAttribute("begin"));
@@ -573,7 +583,7 @@ public final class LyricsManager {
                 if (spans.getLength() == 0) spans = document.getElementsByTagName("span");
                 for (int i = 0; i < spans.getLength(); i++) {
                     if (!(spans.item(i) instanceof Element span)) continue;
-                    String lineText = span.getTextContent().replaceAll("\\s+", " ").trim();
+                    String lineText = WHITESPACE_PATTERN.matcher(span.getTextContent()).replaceAll(" ").trim();
                     long startMs = parseTtmlTimestamp(span.getAttribute("begin"));
                     if (!lineText.isEmpty() && startMs >= 0L) {
                         timed.add(new LyricLine(startMs, lineText));
@@ -593,8 +603,7 @@ public final class LyricsManager {
         if (value == null || value.isBlank()) return -1L;
         String timestamp = value.trim();
 
-        Matcher clock = Pattern.compile("^(?:(\\d+):)?(\\d{2}):(\\d{2})(?:\\.(\\d+))?$")
-                .matcher(timestamp);
+        Matcher clock = TTML_CLOCK_PATTERN.matcher(timestamp);
         try {
             if (clock.matches()) {
                 long hours = clock.group(1) == null ? 0L : Long.parseLong(clock.group(1));
@@ -608,8 +617,7 @@ public final class LyricsManager {
                 return ((hours * 60L + minutes) * 60L + seconds) * 1_000L + fractionMs;
             }
 
-            Matcher offset = Pattern.compile("^([0-9]+(?:\\.[0-9]+)?)(ms|s|m|h)$",
-                    Pattern.CASE_INSENSITIVE).matcher(timestamp);
+            Matcher offset = TTML_OFFSET_PATTERN.matcher(timestamp);
             if (offset.matches()) {
                 double amount = Double.parseDouble(offset.group(1));
                 double multiplier = switch (offset.group(2).toLowerCase(java.util.Locale.ROOT)) {
@@ -659,6 +667,10 @@ public final class LyricsManager {
     private Lyrics fetchLyricsFromLiriQo(String uri, String title, String artist,
                                          String album, long durationSeconds, String isrc,
                                          boolean fullSearch) throws Exception {
+        if (liriqoCooldownUntilMs > System.currentTimeMillis()) {
+            return new Lyrics(uri, LyricsStatus.ERROR, false, List.of(), List.of(),
+                    "LiriQo временно ограничил запросы. Повтори позже");
+        }
         String query = "title=" + encodeQuery(title)
                 + "&artist=" + encodeQuery(artist)
                 + "&duration=" + durationSeconds;
@@ -902,8 +914,11 @@ public final class LyricsManager {
 
     private static String extractLrcTag(String lrc, String tag) {
         if (lrc == null || lrc.isBlank()) return "";
-        Matcher matcher = Pattern.compile("(?i)\\[" + Pattern.quote(tag) + ":([^\\]]*)\\]").matcher(lrc);
-        return matcher.find() ? matcher.group(1).trim() : "";
+        Matcher matcher = LRC_METADATA_TAG_PATTERN.matcher(lrc);
+        while (matcher.find()) {
+            if (tag.equalsIgnoreCase(matcher.group(1))) return matcher.group(2).trim();
+        }
+        return "";
     }
 
     private static boolean sameTrackTitle(String expected, String actual) {
@@ -921,8 +936,8 @@ public final class LyricsManager {
     }
 
     private static boolean sameTrackArtist(String expected, String actual) {
-        String[] expectedParts = expected.split("[,&;/]+");
-        String[] actualParts = actual.split("[,&;/]+");
+        String[] expectedParts = ARTIST_SEPARATOR_PATTERN.split(expected);
+        String[] actualParts = ARTIST_SEPARATOR_PATTERN.split(actual);
         for (String expectedPart : expectedParts) {
             Set<String> expectedForms = comparisonForms(expectedPart);
             for (String actualPart : actualParts) {
@@ -941,11 +956,11 @@ public final class LyricsManager {
     private static Set<String> comparisonForms(String value) {
         Set<String> forms = new HashSet<>();
         if (value == null || value.isBlank()) return forms;
-        String normalized = Normalizer.normalize(value.toLowerCase(java.util.Locale.ROOT),
-                Normalizer.Form.NFKD).replaceAll("\\p{M}+", "");
-        normalized = normalized.replaceAll("\\b(?:feat(?:uring)?|ft)\\.?\\s+.*$", " ");
-        normalized = normalized.replaceAll("[^\\p{L}\\p{N}]+", " ")
-                .trim().replaceAll("\\s+", " ");
+        String normalized = DIACRITIC_PATTERN.matcher(Normalizer.normalize(
+                value.toLowerCase(java.util.Locale.ROOT), Normalizer.Form.NFKD)).replaceAll("");
+        normalized = FEATURE_SUFFIX_PATTERN.matcher(normalized).replaceFirst(" ");
+        normalized = WHITESPACE_PATTERN.matcher(
+                NON_ALPHANUMERIC_PATTERN.matcher(normalized).replaceAll(" ").trim()).replaceAll(" ");
         if (!normalized.isEmpty()) {
             forms.add(normalized);
             String transliterated = transliterateCyrillic(normalized);
@@ -975,8 +990,8 @@ public final class LyricsManager {
     }
 
     private static double tokenDiceSimilarity(String first, String second) {
-        Set<String> a = new HashSet<>(List.of(first.split(" ")));
-        Set<String> b = new HashSet<>(List.of(second.split(" ")));
+        Set<String> a = new HashSet<>(List.of(WHITESPACE_PATTERN.split(first)));
+        Set<String> b = new HashSet<>(List.of(WHITESPACE_PATTERN.split(second)));
         if (a.isEmpty() || b.isEmpty()) return 0d;
         int common = 0;
         for (String token : a) if (b.contains(token)) common++;

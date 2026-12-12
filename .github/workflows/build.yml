@@ -43,6 +43,12 @@ jobs:
         with:
           java-version: '25'
           distribution: 'microsoft'
+      - name: build static UI font weights
+        run: |
+          python3 -m venv .font-tools-venv
+          .font-tools-venv/bin/python -m pip install --disable-pip-version-check "fonttools==4.63.0"
+          .font-tools-venv/bin/python tools/build_ui_fonts.py
+
       - name: make gradle wrapper executable
         run: chmod +x ./gradlew
       - name: build

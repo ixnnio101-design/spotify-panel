@@ -4,11 +4,15 @@ plugins {
 }
 
 repositories {
-	// Add repositories to retrieve artifacts from in here.
-	// You should only use this when depending on other mods because
-	// Loom adds the essential maven repositories to download Minecraft and libraries from automatically.
-	// See https://docs.gradle.org/current/userguide/declaring_repositories.html
-	// for more information about repositories.
+	// This mirror serves Maven Central artifacts and is used before Maven Central
+	// to avoid transient HTTP 429 rate limits in CI.
+	maven {
+		name = 'GoogleMavenCentralMirror'
+		url = 'https://maven-central.storage-download.googleapis.com/maven2/'
+	}
+	mavenCentral()
+
+	// Loom adds the essential Maven repositories for Minecraft and Fabric automatically.
 }
 
 loom {
@@ -30,6 +34,15 @@ dependencies {
 
 	// Fabric API. This is technically optional, but you probably want it anyway.
 	modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}"
+
+	// Unit tests for pure cache/lifecycle helpers.
+	testImplementation "junit:junit:4.13.2"
+}
+
+// The client-side cache utility is pure Java and is exercised by the regular test task.
+sourceSets.test {
+	compileClasspath += sourceSets.client.output
+	runtimeClasspath += sourceSets.client.output
 }
 
 processResources {

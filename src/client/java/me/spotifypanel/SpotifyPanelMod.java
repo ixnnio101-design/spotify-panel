@@ -6,11 +6,8 @@ import me.spotifypanel.spotify.SpotifyClient;
 import me.spotifypanel.spotify.SpotifyCommands;
 
 import net.fabricmc.api.ClientModInitializer;
-import net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry;
-import net.fabricmc.fabric.api.client.rendering.v1.hud.VanillaHudElements;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.text.Text;
-import net.minecraft.util.Identifier;
 
 public class SpotifyPanelMod implements ClientModInitializer {
     public static final String ID = "spotify-panel";
@@ -33,7 +30,6 @@ public class SpotifyPanelMod implements ClientModInitializer {
         PanelControls.register();
         WorldPanel.register();
         EasterEggRenderer.register();
-        HudElementRegistry.attachElementBefore(VanillaHudElements.CHAT, Identifier.of(ID, "panel"), PanelRenderer::render);
     }
 
     /** Сообщение игроку в чат (безопасно вызывать из любого потока). */
