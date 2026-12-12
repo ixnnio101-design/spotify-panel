@@ -821,6 +821,7 @@ public final class WorldPanel {
         // are preserved as subtle layer separation, but no thickness or side faces are invented.
         VertexConsumer material = context.consumers().getBuffer(RenderLayers.entityCutoutNoCull(MATERIAL_TEXTURE_ID));
         for (ModelPart part : MODEL_PARTS) {
+            if (searchMode && "playlist_info".equals(part.name())) continue;
             drawModelPart(material, matrix, cx, centerY, cz, wx, wz, nx, nz, part);
         }
         // Reuse the library-icon geometry for each visible item.
