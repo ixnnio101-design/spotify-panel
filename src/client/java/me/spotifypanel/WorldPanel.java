@@ -1931,10 +1931,24 @@ public final class WorldPanel {
         drawUiText(g, "×", clearX, baseline, g.getColor());
     }
 
+    private static void paintSearchResultsSurface(Graphics2D g, int x, int y, int width, int height) {
+        fillVerticalSurfaceGradient(g, x, y, width, height,
+                new Color(15, 23, 18, 252), new Color(5, 9, 7, 252));
+
+        Color previousColor = g.getColor();
+        java.awt.Stroke previousStroke = g.getStroke();
+        g.setStroke(new BasicStroke(1.0f));
+        g.setColor(new Color(137, 171, 148, 112));
+        g.drawRoundRect(x + 1, y + 1, width - 3, height - 3, 10, 10);
+        g.setColor(new Color(30, 215, 96, 105));
+        g.fillRect(x + 10, y + 5, Math.max(0, width - 20), 1);
+        g.setColor(previousColor);
+        g.setStroke(previousStroke);
+    }
+
     private static void paintSearchResults(Graphics2D g, SpotifyClient.Snapshot snapshot) {
         int x0 = px(-9.4), x1 = px(5.2), y0 = py(SEARCH_RESULTS_TOP), y1 = py(2.4);
-        g.setColor(new Color(7, 12, 9, 250));
-        g.fillRect(x0, y0, x1 - x0, y1 - y0);
+        paintSearchResultsSurface(g, x0, y0, x1 - x0, y1 - y0);
         g.setFont(uiFont(Font.BOLD, 16));
         g.setColor(new Color(30, 225, 100));
         drawUiText(g, "РЕЗУЛЬТАТЫ ПОИСКА", x0 + 13, y0 + 22, g.getColor());
@@ -2052,8 +2066,13 @@ public final class WorldPanel {
         g.setColor(new Color(30, 215, 96));
         g.fillRect(libX, libY, Math.max(18, right - left - 16), 28);
         g.setColor(new Color(5, 18, 10));
-        g.setFont(uiFont(Font.BOLD, 19));
-        drawUiText(g, "≡", libX + 8, libY + 21, g.getColor());
+        g.setStroke(new BasicStroke(1.8f, BasicStroke.CAP_SQUARE, BasicStroke.JOIN_MITER));
+        int libraryMarkLeft = libX + 5;
+        int libraryMarkRight = libX + Math.max(18, right - left - 16) - 5;
+        for (int line = 0; line < 3; line++) {
+            g.drawLine(libraryMarkLeft, libY + 7 + line * 7,
+                    libraryMarkRight - (line == 2 ? 3 : 0), libY + 7 + line * 7);
+        }
 
         int first = Math.max(0, (int) Math.floor(sideScrollVisual));
         double fraction = sideScrollVisual - first;
@@ -2073,24 +2092,92 @@ public final class WorldPanel {
                 g.setStroke(new BasicStroke(2.5f));
                 paintPixelFrame(g, x - 2, y - 2, iconSize + 3, iconSize + 3, new Color(30, 215, 96), 2, 5);
             }
-            // Tiny type glyph distinguishes playlists, albums, artists and saved collections.
-            g.setColor(new Color(5, 12, 8, 220));
-            g.fillRect(x + iconSize - 13, y + iconSize - 13, 13, 13);
-            g.setColor(new Color(235, 245, 238));
-            g.setFont(uiFont(Font.BOLD, 14));
-            drawUiText(g, p.iconMark(), x + iconSize - 11, y + iconSize - 3, g.getColor());
+            // Draw the type mark as vector geometry; the bundled UI font does not
+            // contain every Unicode symbol previously used here.
+            int markSize = 13;
+            int markX = x + iconSize - markSize;
+            int markY = y + iconSize - markSize;
+            g.setColor(new Color(5, 12, 8, 226));
+            g.fillRect(markX, markY, markSize, markSize);
+            drawLibraryKindIcon(g, p.kind(), markX, markY, markSize,
+                    new Color(235, 245, 238));
         }
         g.setClip(oldClip);
         if (sideScrollVisual > 0.01) {
-            g.setFont(uiFont(Font.BOLD, 12));
-            g.setColor(new Color(180, 204, 188));
-            drawUiText(g, "▲", left + 15, y0 - 8, g.getColor());
+            drawScrollArrow(g, left + 15, y0 - 9, true, new Color(180, 204, 188));
         }
         if (sideScrollVisual + 7.0 < libraryEntries.size()) {
-            g.setFont(uiFont(Font.BOLD, 12));
-            g.setColor(new Color(180, 204, 188));
-            drawUiText(g, "▼", left + 15, y0 + 7 * 46 + 9, g.getColor());
+            drawScrollArrow(g, left + 15, y0 + 7 * 46 + 4, false,
+                    new Color(180, 204, 188));
         }
+    }
+
+    private static void drawScrollArrow(Graphics2D g, int centerX, int centerY,
+                                        boolean upward, Color color) {
+        Color previousColor = g.getColor();
+        g.setColor(color);
+        int halfWidth = 4;
+        int tipY = centerY + (upward ? -3 : 3);
+        int baseY = centerY + (upward ? 3 : -3);
+        g.fillPolygon(new int[]{centerX, centerX - halfWidth, centerX + halfWidth},
+                new int[]{tipY, baseY, baseY}, 3);
+        g.setColor(previousColor);
+    }
+
+    private static void drawLibraryKindIcon(Graphics2D g, String kind, int x, int y,
+                                            int size, Color color) {
+        if (g == null || size < 5) return;
+        Color previousColor = g.getColor();
+        java.awt.Stroke previousStroke = g.getStroke();
+        g.setColor(color == null ? Color.WHITE : color);
+        g.setStroke(new BasicStroke(Math.max(1.0f, size / 10.0f),
+                BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+
+        int left = x + 3;
+        int right = x + size - 3;
+        int centerX = x + size / 2;
+        int centerY = y + size / 2;
+        switch (kind == null ? "" : kind) {
+            case "playlist" -> {
+                g.drawLine(left, y + size / 3, right, y + size / 3);
+                g.drawLine(left, centerY, right, centerY);
+                g.drawLine(left, y + size - size / 3, right - 2, y + size - size / 3);
+            }
+            case "album" -> {
+                g.drawRoundRect(x + 3, y + 3, size - 6, size - 6, 3, 3);
+                g.drawOval(centerX - 2, centerY - 2, 4, 4);
+            }
+            case "artist" -> {
+                g.drawOval(centerX - 2, y + 2, 4, 4);
+                g.drawArc(x + 3, y + 7, size - 6, size - 6, 0, 180);
+            }
+            case "saved_tracks" -> {
+                java.awt.geom.Path2D heart = new java.awt.geom.Path2D.Float();
+                heart.moveTo(centerX, y + size - 3);
+                heart.curveTo(x + 1, y + size / 2, x + 1, y + 2, centerX, y + 5);
+                heart.curveTo(x + size - 1, y + 2, x + size - 1, y + size / 2,
+                        centerX, y + size - 3);
+                g.draw(heart);
+            }
+            case "show", "saved_episodes" -> {
+                g.fillOval(centerX - 2, centerY - 2, 4, 4);
+                g.drawArc(x + 2, y + 2, size - 4, size - 4, 220, 100);
+                g.drawArc(x + 5, y + 5, size - 10, size - 10, 220, 100);
+            }
+            case "audiobook" -> {
+                java.awt.geom.Path2D book = new java.awt.geom.Path2D.Float();
+                book.moveTo(centerX, y + size - 3);
+                book.curveTo(x + 3, y + size - 5, x + 2, y + 5, centerX, y + 6);
+                book.curveTo(x + size - 2, y + 5, x + size - 3, y + size - 5,
+                        centerX, y + size - 3);
+                g.draw(book);
+                g.drawLine(centerX, y + 6, centerX, y + size - 3);
+            }
+            default -> g.drawOval(centerX - 2, centerY - 2, 4, 4);
+        }
+
+        g.setColor(previousColor);
+        g.setStroke(previousStroke);
     }
 
     private static void paintPlaylistHeader(Graphics2D g, SpotifyClient.LibraryEntry selected, List<SpotifyClient.Item> items) {
@@ -2581,8 +2668,7 @@ public final class WorldPanel {
 
     private static void paintNowPlayingCoverPartial(Graphics2D g, SpotifyClient.Snapshot s) {
         UiRect rect = nowPlayingCoverRect();
-        g.setColor(new Color(7, 11, 8, 248));
-        g.fillRect(rect.x(), rect.y(), rect.width(), rect.height());
+        fillNowPlayingGradientSegment(g, rect);
         int coverX = nowPlayingCoverX(), coverY = nowPlayingCoverY(), coverSize = nowPlayingCoverSize();
         int[] cover = s.track() == null ? null : SpotifyPanelMod.spotify.pixels(s.track().coverUrl(), 128);
         drawCover(g, cover, 128, coverX, coverY, coverSize);
@@ -2593,8 +2679,7 @@ public final class WorldPanel {
 
     private static void paintBottomCoverPartial(Graphics2D g, SpotifyClient.Snapshot s) {
         UiRect rect = bottomCoverRect();
-        g.setColor(new Color(4, 7, 5, 250));
-        g.fillRect(rect.x(), rect.y(), rect.width(), rect.height());
+        fillBottomPlayerGradientSegment(g, rect);
         int leftCover = px(-10.4), leftY = py(2.3) + 12;
         int[] cover = s.track() == null ? null : SpotifyPanelMod.spotify.pixels(s.track().coverUrl(), 48);
         drawCover(g, cover, 48, leftCover, leftY, 50);
@@ -2674,8 +2759,7 @@ public final class WorldPanel {
 
     private static void paintBottomMetadataPartial(Graphics2D g, SpotifyClient.Snapshot s) {
         UiRect rect = bottomMetadataRect();
-        g.setColor(new Color(4, 7, 5, 250));
-        g.fillRect(rect.x(), rect.y(), rect.width(), rect.height());
+        fillBottomPlayerGradientSegment(g, rect);
         int y0 = py(2.3), leftCover = px(-10.4), leftY = y0 + 12;
         int[] cover = s.track() == null ? null : SpotifyPanelMod.spotify.pixels(s.track().coverUrl(), 48);
         drawCover(g, cover, 48, leftCover, leftY, 50);
@@ -2692,8 +2776,7 @@ public final class WorldPanel {
 
     private static void paintBottomPlayButtonPartial(Graphics2D g, SpotifyClient.Snapshot s) {
         UiRect rect = bottomPlayButtonRect();
-        g.setColor(new Color(4, 7, 5, 250));
-        g.fillRect(rect.x(), rect.y(), rect.width(), rect.height());
+        fillBottomPlayerGradientSegment(g, rect);
         int center = (px(-3.0) + px(3.0)) / 2;
         int controlCenterY = py(2.3) + 26;
         g.setColor(new Color(30, 215, 96));
@@ -2710,8 +2793,7 @@ public final class WorldPanel {
 
     private static void paintBottomProgressPartial(Graphics2D g, SpotifyClient.Snapshot s) {
         UiRect rect = bottomProgressRect();
-        g.setColor(new Color(4, 7, 5, 250));
-        g.fillRect(rect.x(), rect.y(), rect.width(), rect.height());
+        fillBottomPlayerGradientSegment(g, rect);
         long duration = s.track() == null ? 0 : Math.max(0, s.track().durationMs());
         long visualProgress = progressVisualInitialized ? Math.round(displayedProgressMs) : s.currentProgress();
         long progress = duration == 0 ? 0 : Math.max(0, Math.min(duration, visualProgress));
@@ -2730,8 +2812,7 @@ public final class WorldPanel {
 
     private static void paintBottomVolumePartial(Graphics2D g, int volume) {
         UiRect rect = bottomVolumeRect();
-        g.setColor(new Color(4, 7, 5, 250));
-        g.fillRect(rect.x(), rect.y(), rect.width(), rect.height());
+        fillBottomPlayerGradientSegment(g, rect);
         int volumeBarX = volumeSliderX0(), volumeBarRight = volumeSliderX1();
         int volumeCenterY = volumeSliderY();
         drawVolumeIcon(g, volumeGroupLeft(), volumeCenterY - 16, volume);
@@ -2745,8 +2826,7 @@ public final class WorldPanel {
 
     private static void paintNowPlayingStatus(Graphics2D g, SpotifyClient.Snapshot s) {
         UiRect rect = nowPlayingStatusRect();
-        g.setColor(new Color(7, 11, 8, 248));
-        g.fillRect(rect.x(), rect.y(), rect.width(), rect.height());
+        fillNowPlayingGradientSegment(g, rect);
         paintNowPlayingStatusContent(g, s);
     }
 
@@ -3409,11 +3489,30 @@ public final class WorldPanel {
 
     private static void fillVerticalSurfaceGradient(Graphics2D g, int x, int y, int w, int h,
                                                     Color top, Color bottom) {
-        if (w <= 0 || h <= 0) return;
+        fillVerticalGradientSegment(g, x, y, w, h, y, y + h, top, bottom);
+    }
+
+    /** Paints a clipped part of a larger vertical gradient without restarting its color ramp. */
+    private static void fillVerticalGradientSegment(Graphics2D g, int x, int y, int w, int h,
+                                                    int gradientTopY, int gradientBottomY,
+                                                    Color top, Color bottom) {
+        if (w <= 0 || h <= 0 || gradientBottomY <= gradientTopY) return;
         java.awt.Paint previous = g.getPaint();
-        g.setPaint(new java.awt.GradientPaint(x, y, top, x, y + h, bottom));
+        g.setPaint(new java.awt.GradientPaint(x, gradientTopY, top, x, gradientBottomY, bottom));
         g.fillRect(x, y, w, h);
         g.setPaint(previous);
+    }
+
+    private static void fillBottomPlayerGradientSegment(Graphics2D g, UiRect rect) {
+        fillVerticalGradientSegment(g, rect.x(), rect.y(), rect.width(), rect.height(),
+                py(2.3), py(0.2),
+                new Color(13, 20, 15, 250), new Color(4, 7, 5, 250));
+    }
+
+    private static void fillNowPlayingGradientSegment(Graphics2D g, UiRect rect) {
+        fillVerticalGradientSegment(g, rect.x(), rect.y(), rect.width(), rect.height(),
+                py(12.7), py(2.4),
+                new Color(16, 24, 18, 248), new Color(6, 9, 7, 248));
     }
 
     private static void fillSteppedGradient(Graphics2D g, int x, int y, int w, int h, Color top, Color bottom, int bands) {
