@@ -389,13 +389,7 @@ public final class WorldPanel {
     private static final double LYRICS_LAYER_X = -1.02;
     private static final double BOTTOM_COVER_LAYER_X = -1.10;
     private static final double NOW_PLAYING_COVER_LAYER_X = -1.14;
-    // Search results replace the playlist header and track table with one continuous
-    // inset surface. Its depth is just in front of the old header artwork plane.
-    private static final double SEARCH_RESULTS_LAYER_X = -1.04;
-
     private static final List<OverlaySurface> OVERLAY_SURFACES = createOverlaySurfaces();
-    private static final OverlaySurface SEARCH_RESULTS_SURFACE =
-            new OverlaySurface(contentRect(), SEARCH_RESULTS_LAYER_X);
     private static final List<OverlaySurface> SHADOW_SURFACES = OVERLAY_SURFACES;
 
     public static void register() {
@@ -1773,10 +1767,26 @@ public final class WorldPanel {
 
     private static List<OverlaySurface> activeOverlaySurfaces() {
         if (!searchMode()) return OVERLAY_SURFACES;
-        List<OverlaySurface> surfaces = new ArrayList<>(OVERLAY_SURFACES);
-        // This topmost single quad bridges the former header artwork cutout and the
-        // lower table plane. The search list therefore has no split-depth seams.
-        surfaces.add(SEARCH_RESULTS_SURFACE);
+
+        List<OverlaySurface> surfaces = new ArrayList<>(OVERLAY_SURFACES.size());
+        UiRect expandedContent = contentRect();
+        UiRect trackTable = trackTableRect();
+        for (OverlaySurface surface : OVERLAY_SURFACES) {
+            // Search results take over the playlist header, including its cover.
+            // Remove those old planes instead of leaving them underneath the list.
+            if (surface.modelX() == PLAYLIST_HEADER_LAYER_X
+                    || surface.modelX() == PLAYLIST_COVER_LAYER_X) {
+                continue;
+            }
+
+            // Expand the existing track-table surface upward into the former header.
+            // Its depth remains CONTENT_LAYER_X, so search does not move toward the player.
+            if (surface.modelX() == CONTENT_LAYER_X && surface.region().equals(trackTable)) {
+                surfaces.add(new OverlaySurface(expandedContent, CONTENT_LAYER_X));
+            } else {
+                surfaces.add(surface);
+            }
+        }
         return List.copyOf(surfaces);
     }
 
